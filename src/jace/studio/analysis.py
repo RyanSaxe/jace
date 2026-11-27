@@ -266,6 +266,9 @@ def _execute_playout_branches(
             step_errors=step_errors,
         )
         return "cpu", None
+    if not engine.can_load_checkpoint(run_id, model_ref):
+        msg = f"checkpoint not found: {model_ref}"
+        raise FileNotFoundError(msg)
     return _step_branches_model(
         branches, engine=engine, run_id=run_id, model_ref=model_ref, max_plies=max_plies, step_errors=step_errors
     )
