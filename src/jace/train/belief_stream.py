@@ -38,7 +38,7 @@ from jace.belief import (
     save_format_prior,
 )
 from jace.belief.embeddings import CardTable, own_parameters
-from jace.forks.batch import _engine_error_types, _safe_encode_one
+from jace.forks.batch import _safe_encode_one, engine_error_types
 from jace.forks.collect import concat_observation_batches
 from jace.forks.search import extract_public_belief_inputs
 from jace.manabot_seam import on_device
@@ -427,7 +427,7 @@ class BeliefStreamTrainer:
                 capture_obs=capture_obs,
                 obs_space=self._obs_space,
             )
-        except _engine_error_types():
+        except engine_error_types():
             return False
         self._store_samples(sampled)
         raw_end = game.get("end")
