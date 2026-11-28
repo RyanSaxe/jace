@@ -39,7 +39,11 @@ from jace.belief import (
     infer_belief_state,
     project_belief_overrides,
 )
-from jace.eval.deals import wilson_interval
+from jace.forks._search_select import (
+    _action_stats,
+    _select_action,
+    _should_expand_probe,
+)
 from jace.forks.batch import (
     _batched_eval,
     _engine_error_types,
@@ -67,10 +71,8 @@ __all__ = (
     "sample_opponent_worlds",
 )
 
-_Z_95 = 1.959963984540054
 _WORLD_STRIDE = 9973
 _BRANCH_MULT = 1_000_003
-_TIE_XOR = 0x5A5A
 _REFILL_FACTOR = 8
 _COLORS = 5
 _TURN_SCALE = 20.0
@@ -91,6 +93,10 @@ class SearchConfig:
     temperature: float = 0.0
     prior_only: bool = False
     prior_alpha: float = 0.0
+    confidence_skip_prob: float | None = None
+    probe_worlds: int = 0
+    probe_expand_confidence: float = 0.90
+    probe_expand_margin: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,6 +441,7 @@ def sample_opponent_worlds(
     overrides: BeliefOverride | None = None,
     already_projected: bool = False,
     unmaterialized_pins: set[str] | None = None,
+    world_offset: int = 0,
 ) -> list[managym.Env]:
     eff = belief
     if overrides is not None and not already_projected:
@@ -451,7 +458,7 @@ def sample_opponent_worlds(
             opp_seat=opp_seat,
             gy_counts=gy_counts,
             overrides=overrides,
-            world_seed=seed + w * _WORLD_STRIDE,
+            world_seed=seed + (world_offset + w) * _WORLD_STRIDE,
             unmaterialized_pins=missing_pins,
         )
         for w in range(max(0, k))
@@ -459,20 +466,29 @@ def sample_opponent_worlds(
 
 
 def _spawn_branches(
-    worlds: Sequence[managym.Env], *, num_actions: int, hero_idx: int, seed: int
+    worlds: Sequence[managym.Env], *, num_actions: int, hero_idx: int, seed: int, world_offset: int = 0
 ) -> list[_SearchBranch]:
     branches: list[_SearchBranch] = []
     for w_idx, world_env in enumerate(worlds):
-        pseed = seed * _BRANCH_MULT + w_idx * _WORLD_STRIDE
+        pseed = seed * _BRANCH_MULT + (world_offset + w_idx) * _WORLD_STRIDE
         for a_idx in range(num_actions):
             b_env = _safe_clone(world_env)
             if b_env is not None:
                 b_env.set_seed(pseed)
                 nobs, done, failed = _safe_step(b_env, a_idx)
-                br = _SearchBranch(w_idx, a_idx, hero_idx, b_env, nobs, random.Random(pseed), done, failed, 1)
+                br = _SearchBranch(
+                    world_offset + w_idx, a_idx, hero_idx, b_env, nobs, random.Random(pseed), done, failed, 1
+                )
             else:
                 br = _SearchBranch(
-                    w_idx, a_idx, hero_idx, world_env, None, random.Random(pseed), done=True, failed=True
+                    world_offset + w_idx,
+                    a_idx,
+                    hero_idx,
+                    world_env,
+                    None,
+                    random.Random(pseed),
+                    done=True,
+                    failed=True,
                 )
             branches.append(br)
     return branches
@@ -498,48 +514,12 @@ def _step_branches(
                 b.steps += 1
 
 
-def _action_stats(scores: Sequence[float]) -> tuple[float, tuple[float, float]]:
-    if not scores:
-        return 0.5, (0.0, 1.0)
-    mean_v = sum(scores) / len(scores)
-    if len(scores) == 1:
-        return mean_v, wilson_interval(mean_v, 1)
-    var = sum((s - mean_v) ** 2 for s in scores) / (len(scores) - 1)
-    half = _Z_95 * math.sqrt(max(0.0, var) / len(scores))
-    return mean_v, (max(0.0, mean_v - half), min(1.0, mean_v + half))
-
-
-_MIN_PRIOR_PROB = 1e-8
-
-
-def _mmd_scores(values: Sequence[float], *, priors: Sequence[float], prior_alpha: float) -> list[float]:
-    if prior_alpha <= 0.0:
-        return list(values)
-    return [
-        values[i] + prior_alpha * math.log(max(_MIN_PRIOR_PROB, priors[i] if i < len(priors) else _MIN_PRIOR_PROB))
-        for i in range(len(values))
-    ]
-
-
-def _select_action(
-    values: Sequence[float], *, priors: Sequence[float], temperature: float, seed: int, prior_alpha: float = 0.0
-) -> int:
-    scores = _mmd_scores(values, priors=priors, prior_alpha=prior_alpha)
-    if temperature <= 0.0:
-        return max(range(len(scores)), key=lambda i: (scores[i], priors[i] if i < len(priors) else 0.0))
-    hi = max(scores)
-    weights = [math.exp((v - hi) / temperature) for v in scores]
-    return random.Random(seed ^ _TIE_XOR).choices(range(len(scores)), weights=weights, k=1)[0]
-
-
 def format_pin_materialization_warnings(unmaterialized_pins: set[str]) -> tuple[str, ...]:
     if not unmaterialized_pins:
         return ()
     names = ", ".join(sorted(unmaterialized_pins))
-    msg = (
-        f"Could not materialize pinned card(s) absent from the instantiated opponent library in managym 0.2.6: {names}."
-    )
-    return (msg,)
+    prefix = "Could not materialize pinned card(s) absent from the instantiated opponent library in managym 0.2.6"
+    return (f"{prefix}: {names}.",)
 
 
 def run_local_search(
@@ -560,7 +540,8 @@ def run_local_search(
     n_act = len(obs.action_space.actions)
     probs_list, _, _ = _batched_eval(scope, obs_space=obs_space, observations=[obs])
     priors = probs_list[0] if probs_list and probs_list[0] else tuple([1.0 / max(1, n_act)] * n_act)
-    if n_act <= 1 or config.worlds <= 0:
+    conf_skip = config.confidence_skip_prob is not None and bool(priors) and max(priors) >= config.confidence_skip_prob
+    if n_act <= 1 or config.worlds <= 0 or conf_skip:
         best_prior = max(range(n_act), key=lambda i: priors[i]) if n_act > 0 else 0
         ms = (time.perf_counter() - t0) * 1000.0
         return SearchResult(
@@ -569,30 +550,50 @@ def run_local_search(
     hero, opp = int(obs.agent.player_index), int(obs.opponent.player_index)
     known_hand = extract_revealed_hand_cards(obs, hero_seat=hero)
     eff_overrides = _merge_revealed_hand_override(obs, hero_seat=hero, overrides=overrides)
-    unmaterialized_pins: set[str] = set()
-    worlds = sample_opponent_worlds(
-        env,
-        belief,
-        opp_seat=opp,
-        k=config.worlds,
-        seed=seed,
-        revealed_counts=revealed_counts,
-        copy_limits=copy_limits,
-        overrides=eff_overrides,
-        already_projected=already_projected and not known_hand,
-        unmaterialized_pins=unmaterialized_pins,
-    )
-    branches = _spawn_branches(worlds, num_actions=n_act, hero_idx=hero, seed=seed)
-    _step_branches(branches, scope=scope, obs_space=obs_space, config=config)
+    proj_done, unmaterialized_pins = already_projected and not known_hand, set()
     per_act: list[list[float]] = [[] for _ in range(n_act)]
-    for b in branches:
-        if not b.failed:
-            per_act[b.action_idx].append(_terminal_score(b.env, hero_idx=hero, leaf_value=b.leaf_value))
+
+    def _run_chunk(k: int, offset: int) -> int:
+        worlds = sample_opponent_worlds(
+            env,
+            belief,
+            opp_seat=opp,
+            k=k,
+            seed=seed,
+            revealed_counts=revealed_counts,
+            copy_limits=copy_limits,
+            overrides=eff_overrides,
+            already_projected=proj_done,
+            unmaterialized_pins=unmaterialized_pins,
+            world_offset=offset,
+        )
+        branches = _spawn_branches(worlds, num_actions=n_act, hero_idx=hero, seed=seed, world_offset=offset)
+        _step_branches(branches, scope=scope, obs_space=obs_space, config=config)
+        for b in branches:
+            if not b.failed:
+                per_act[b.action_idx].append(_terminal_score(b.env, hero_idx=hero, leaf_value=b.leaf_value))
+        return len(worlds)
+
+    first_k = config.probe_worlds if 0 < config.probe_worlds < config.worlds else config.worlds
+    total_worlds = _run_chunk(first_k, 0)
     stats = [_action_stats(s) for s in per_act]
     vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
     chosen = _select_action(
         vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
     )
+    if first_k < config.worlds and _should_expand_probe(
+        vals,
+        priors=priors,
+        probe_chosen=chosen,
+        expand_confidence=config.probe_expand_confidence,
+        expand_margin=config.probe_expand_margin,
+    ):
+        total_worlds += _run_chunk(config.worlds - first_k, first_k)
+        stats = [_action_stats(s) for s in per_act]
+        vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
+        chosen = _select_action(
+            vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
+        )
     ms = (time.perf_counter() - t0) * 1000.0
     warnings = format_pin_materialization_warnings(unmaterialized_pins)
-    return SearchResult(chosen, vals, ci95, tuple(priors), len(worlds), config.horizon_plies, ms, warnings)
+    return SearchResult(chosen, vals, ci95, tuple(priors), total_worlds, config.horizon_plies, ms, warnings)

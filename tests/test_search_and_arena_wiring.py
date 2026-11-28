@@ -18,6 +18,7 @@ from jace.eval.arena import (
     run_arena_match,
 )
 from jace.eval.deals import Deal, build_deals
+from jace.forks._search_select import _should_expand_probe
 from jace.forks.arena import fit_arena_format_prior, run_search_arena_match
 from jace.forks.arena import main as search_arena_main
 from jace.forks.search import (
@@ -353,3 +354,96 @@ def test_mmd_regularized_search_action_selection() -> None:
     assert _select_action(values, priors=priors, temperature=0.0, seed=1, prior_alpha=0.05) == 0
     # A decisive tactical swing (+0.30 win prob) still overrides the policy prior cleanly.
     assert _select_action((0.40, 0.70), priors=priors, temperature=0.0, seed=1, prior_alpha=0.05) == 1
+
+
+def test_adaptive_search_gating_and_two_stage_probe_expansion() -> None:
+    # Even at 99.99% policy confidence, probe disagreement forces expansion to catch overconfident blunders.
+    assert (
+        _should_expand_probe(
+            (0.60, 0.78), priors=(0.9999, 0.0001), probe_chosen=1, expand_confidence=0.90, expand_margin=0.0
+        )
+        is True
+    )
+    # When probe agrees with a confident policy and margin is clear, early-exit without expanding.
+    assert (
+        _should_expand_probe(
+            (0.75, 0.55), priors=(0.96, 0.04), probe_chosen=0, expand_confidence=0.90, expand_margin=0.05
+        )
+        is False
+    )
+    # Close probe Q-values within expand_margin still trigger expansion.
+    assert (
+        _should_expand_probe(
+            (0.62, 0.59), priors=(0.96, 0.04), probe_chosen=0, expand_confidence=0.90, expand_margin=0.05
+        )
+        is True
+    )
+    # Low policy confidence (<0.90) triggers expansion even if probe tentatively agrees.
+    assert (
+        _should_expand_probe(
+            (0.65, 0.50), priors=(0.70, 0.30), probe_chosen=0, expand_confidence=0.90, expand_margin=0.0
+        )
+        is True
+    )
+
+    deal = build_deals(elemental_decks()[:2], count=1, seed=19, decklists="closed")[0]
+    env, obs = _advance_to_branchable_priority(deal)
+    hero_seat = int(obs.agent.player_index)
+    prior = fit_arena_format_prior(format_id="elemental-test")
+    belief, revealed = build_belief_from_obs(obs, prior=prior, hero_seat=hero_seat, prior_only=True)
+    agent, obs_space = build_agent(
+        hidden_dim=16, attention_layers=1, decision_memory="none", bucketed_shapes=True, live_tokens=False
+    )
+    agent.eval()
+    with agent.inference_scope() as scope:
+        skipped = run_local_search(
+            env,
+            obs,
+            scope=scope,
+            obs_space=obs_space,
+            belief=belief,
+            config=SearchConfig(worlds=4, horizon_plies=4, prior_only=True, confidence_skip_prob=0.0),
+            seed=77,
+            revealed_counts=revealed,
+        )
+        assert skipped.worlds_sampled == 0
+
+        full = run_local_search(
+            env,
+            obs,
+            scope=scope,
+            obs_space=obs_space,
+            belief=belief,
+            config=SearchConfig(worlds=4, horizon_plies=4, prior_only=True),
+            seed=77,
+            revealed_counts=revealed,
+        )
+        expanded = run_local_search(
+            env,
+            obs,
+            scope=scope,
+            obs_space=obs_space,
+            belief=belief,
+            config=SearchConfig(
+                worlds=4, horizon_plies=4, prior_only=True, probe_worlds=2, probe_expand_confidence=1.01
+            ),
+            seed=77,
+            revealed_counts=revealed,
+        )
+        assert expanded.worlds_sampled == 4
+        assert expanded.action_values == pytest.approx(full.action_values, abs=1e-6)
+        assert expanded.chosen_action == full.chosen_action
+
+        probe_only = run_local_search(
+            env,
+            obs,
+            scope=scope,
+            obs_space=obs_space,
+            belief=belief,
+            config=SearchConfig(
+                worlds=4, horizon_plies=4, prior_only=True, probe_worlds=2, probe_expand_confidence=0.0
+            ),
+            seed=77,
+            revealed_counts=revealed,
+        )
+        assert probe_only.worlds_sampled in {2, 4}
