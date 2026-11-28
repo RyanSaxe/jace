@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from manabot.backends.torch.arrays import on_device
 
 from jace.forks.batch import (
     BatchedForkCollectorPool,
@@ -34,6 +33,7 @@ from jace.forks.batch import (
     _terminal_score,
 )
 from jace.forks.collect import ForkStats, concat_observation_batches
+from jace.manabot_seam import on_device
 from jace.rl.losses import categorical_value_loss, fork_pairwise_loss, policy_log_probs
 from jace.storage.gameplay import RunLayout, append_metric
 
@@ -43,11 +43,9 @@ if TYPE_CHECKING:
     from contextlib import ExitStack
     from pathlib import Path
 
-    from manabot.backends.torch.policy import ActorCritic, PolicyInference
-    from manabot.env.observation import ObservationSpace
-
     from jace.collect.agent import DecisionMemoryKind
     from jace.eval.deals import Deal
+    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
     from jace.rl.loop import PrepareAuxFn
 
 __all__ = (

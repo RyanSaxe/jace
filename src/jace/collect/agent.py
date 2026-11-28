@@ -13,11 +13,15 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
-from manabot.backends.torch.policy import ActorCritic
-from manabot.env.memory_store import MemoryArchive, archive_memory, restore_memory
-from manabot.env.observation import ObservationSpace
-from manabot.infra.config import ModelConfig, ObservationConfig
-
+from jace.manabot_seam import (
+    ActorCritic,
+    MemoryArchive,
+    ModelConfig,
+    ObservationConfig,
+    ObservationSpace,
+    archive_memory,
+    restore_memory,
+)
 from jace.rl import (
     CreditFn,
     DampedSchedule,
@@ -32,7 +36,7 @@ from jace.rl import (
 )
 
 if TYPE_CHECKING:
-    from manabot.training.rollout.collection import RolloutBatch
+    from jace.manabot_seam import RolloutBatch
 
 __all__ = (
     "DECISION_MEMORY_CAPACITIES",

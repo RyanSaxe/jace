@@ -40,6 +40,7 @@ storage, and runnable CLIs. Imports flow downward only and are enforced by
 | `src/jace/storage/` | Gameplay run folders (`gameplay.py`) and file-locked pretraining run records (`pretrain.py`, leaf) | Only `gameplay.py` |
 | `src/jace/cards/` | `CardPool`, program-based `CardEncoder`, and frozen `CardTable` (leaf) | No |
 | `src/jace/data/` | 17Lands and MTGJSON loaders, deterministic splits, program tokens, and engine `catalog.py` seam (leaf) | Only `catalog.py` |
+| `src/jace/manabot_seam.py` | Sole authorized isolation boundary to upstream `manabot` (retirement seam, leaf) | Yes (`manabot` only) |
 | `src/jace/modules.py` | Shared transformer builder, packed `encode_real`, and device selection (leaf) | No |
 | `scripts/` | Standalone operational scripts with PEP 723 metadata (such as `colab_run.py`) | No |
 

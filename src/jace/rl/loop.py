@@ -16,21 +16,24 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 import torch
-from manabot.backends.torch.arrays import on_device
-from manabot.backends.torch.collection import CollectionSession
-from manabot.backends.torch.rollout import AdmittedRollout
-from manabot.env.match import Match, Reward
-from manabot.infra.config import MatchConfig, RewardConfig
-from manabot.policy.prepare import catalog_programs, reference_distribution
-from manabot.training.rollout.collection import (
+
+from jace.manabot_seam import (
+    AdmittedRollout,
+    CollectionSession,
     Collector,
+    Match,
+    MatchConfig,
+    Reward,
+    RewardConfig,
     RolloutBatch,
+    catalog_programs,
     close_collector,
     collect,
     collect_pair,
+    on_device,
     open_collector,
+    reference_distribution,
 )
-
 from jace.rl.credit import CreditFn, Trajectory, standardize_advantages
 from jace.rl.diagnostics import GradientAgreementTracker, snapshot_win_rate
 from jace.rl.ema import EmaWeights, resolve_ema_weights
@@ -54,10 +57,9 @@ from jace.rl.select import SelectFn, bucketed_minibatch_order, training_row_inde
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
-    from manabot.training.decks import UniformDecks
     from torch.optim import Optimizer
+
+    from jace.manabot_seam import ActorCritic, ObservationSpace, UniformDecks
 
 __all__ = (
     "AuxLossFn",

@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, Protocol, Self
 
 import managym
 import torch
-from manabot.backends.torch.bot import evaluate_observation
 from managym.enums import ActionSpaceEnum
 
 from jace.collect.agent import DecisionMemoryKind, build_agent
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.deals import Deal, build_deals, build_human_deals
 from jace.forks.collect import ForkExample, concat_observation_batches
+from jace.manabot_seam import evaluate_observation
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -31,8 +31,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import numpy as np
-    from manabot.backends.torch.policy import ActorCritic, PolicyInference
-    from manabot.env.observation import ObservationSpace
+
+    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
 
 __all__ = (
     "BatchedForkCollectorPool",

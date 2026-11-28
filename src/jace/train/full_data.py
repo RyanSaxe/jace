@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
 
 from jace.collect.agent import DecisionMemoryKind, build_agent, build_damped_rl_components
 from jace.collect.decks import (
@@ -53,6 +52,7 @@ from jace.eval import (
     summarize_paired_deals,
 )
 from jace.forks.audit import BatchedForkSpec, add_fork_cli_args, open_batched_fork_hook
+from jace.manabot_seam import load_checkpoint
 from jace.modules import default_device_name
 from jace.rl import (
     EmaWeights,
@@ -81,8 +81,7 @@ from jace.storage.gameplay import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
+    from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "FullDataConfig",

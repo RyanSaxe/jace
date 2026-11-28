@@ -17,13 +17,11 @@ from pathlib import Path
 from typing import Literal, Self
 
 import managym
-from manabot.backends.torch.bot import evaluate_observation
-from manabot.backends.torch.policy import ActorCritic, PolicyInference
-from manabot.env.observation import ObservationSpace
 from managym.disclosure import DecklistDisclosure
 from managym.recording import ScalarCapture
 
 from jace.collect.decks import HumanDeckCatalog, elemental_decks, sample_human_decks
+from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference, evaluate_observation
 
 __all__ = (
     "Deal",

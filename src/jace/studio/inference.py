@@ -19,10 +19,9 @@ from typing import TYPE_CHECKING
 
 import managym
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
-from manabot.env.observation import ObservationSpace
 from managym.enums import ActionEnum
 
+from jace.manabot_seam import ObservationSpace, load_checkpoint
 from jace.modules import default_device_name
 from jace.studio.replay import engine_step_errors, non_permanent_card_names, serialize_legal_actions
 from jace.studio.runs import resolve_run_dir
@@ -30,7 +29,7 @@ from jace.studio.runs import resolve_run_dir
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from manabot.backends.torch.policy import ActorCritic, PolicyInference
+    from jace.manabot_seam import ActorCritic, PolicyInference
 
 __all__ = (
     "BranchStepEvent",

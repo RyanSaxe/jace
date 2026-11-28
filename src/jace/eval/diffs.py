@@ -11,11 +11,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import managym
-from manabot.backends.torch.policy import ActorCritic
-from manabot.env.observation import ObservationSpace
 from managym.enums import ActionEnum, ActionSpaceEnum
 
 from jace.eval.deals import Deal, PolicyPlayer
+from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "DecisionShift",

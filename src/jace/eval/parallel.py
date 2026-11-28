@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint, save_checkpoint
 
 from jace.eval.deals import (
     Deal,
@@ -37,13 +36,14 @@ from jace.eval.deals import (
     play_match,
     random_player,
 )
+from jace.manabot_seam import load_checkpoint, save_checkpoint
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     import managym
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
+
+    from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "AdaptiveEvalConfig",

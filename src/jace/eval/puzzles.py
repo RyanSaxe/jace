@@ -19,8 +19,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import managym
-from manabot.backends.torch.bot import evaluate_observation
-from manabot.backends.torch.checkpoint import load_checkpoint
 
 from jace.eval._puzzles_core import (
     PUZZLE_DEFAULT_PLAYOUTS,
@@ -47,10 +45,10 @@ from jace.eval._puzzles_core import (
     summarize_puzzle_scores,
     verify_puzzle_candidate,
 )
+from jace.manabot_seam import evaluate_observation, load_checkpoint
 
 if TYPE_CHECKING:
-    from manabot.backends.torch.policy import ActorCritic, PolicyInference
-    from manabot.env.observation import ObservationSpace
+    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
 
 __all__ = (
     "PUZZLE_DEFAULT_PLAYOUTS",

@@ -21,15 +21,19 @@ from typing import TYPE_CHECKING, Self
 
 import managym
 import torch
-from manabot.backends.torch.arrays import on_device
-from manabot.backends.torch.bot import evaluate_observation
-from manabot.backends.torch.policy import ActorCritic, PolicyInference
-from manabot.env.observation import ObservationSpace
-from manabot.infra.config import ModelConfig, ObservationConfig
 from managym.enums import ActionSpaceEnum
 
 from jace.collect.decks import elemental_decks
 from jace.eval.deals import Deal, build_deals
+from jace.manabot_seam import (
+    ActorCritic,
+    ModelConfig,
+    ObservationConfig,
+    ObservationSpace,
+    PolicyInference,
+    evaluate_observation,
+    on_device,
+)
 from jace.rl.losses import fork_pairwise_loss, policy_log_probs
 
 if TYPE_CHECKING:

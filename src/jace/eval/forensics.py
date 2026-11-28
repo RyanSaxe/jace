@@ -15,12 +15,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import managym
-from manabot.backends.torch.policy import ActorCritic
-from manabot.env.observation import ObservationSpace
 from managym.enums import ActionEnum, ActionSpaceEnum
 from managym.recording import ScalarCapture
 
 from jace.eval.deals import Deal, PolicyPlayer, wilson_interval
+from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "ForensicsReport",
