@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/Primitives";
+import { deltaToneClass, WinEstimateSection } from "@/components/WinEstimateSection";
 import type {
   BoardState,
   BranchStepEvent,
@@ -360,96 +361,6 @@ export interface TabletopDockProps {
 
 function formatSignedPct(delta: number): string {
   return delta > 0 ? `+${delta}%` : `${delta}%`;
-}
-
-function deltaToneClass(delta: number): string {
-  if (delta > 0) return "text-[var(--win)] font-semibold";
-  if (delta < 0) return "text-[var(--loss)] font-semibold";
-  return "text-[var(--text-3)]";
-}
-
-function WinEstimateBar(props: {
-  label: string;
-  winPct: number;
-  barColor: string;
-  delta?: number;
-}): ReactNode {
-  const showDelta = props.delta !== undefined && props.delta !== 0;
-  const barWidth = `${Math.max(2, props.winPct)}%`;
-  return (
-    <div className="flex flex-col gap-0.5">
-      <div className="flex items-center justify-between gap-2 text-[10.5px]">
-        <span className="font-semibold text-[var(--text-2)] truncate">{props.label}</span>
-        <span className="tabular flex items-center gap-1.5 shrink-0">
-          <strong className="text-[var(--text)]">{props.winPct}%</strong>
-          {showDelta ? (
-            <span className={deltaToneClass(props.delta ?? 0)}>
-              {formatSignedPct(props.delta ?? 0)}
-            </span>
-          ) : null}
-        </span>
-      </div>
-      <div className="h-[7px] rounded-full bg-[var(--surface-2)] overflow-hidden">
-        <div
-          className="h-full rounded-full transition-all duration-200"
-          style={{ width: barWidth, background: props.barColor }}
-        />
-      </div>
-    </div>
-  );
-}
-
-function WinEstimateSection(props: {
-  labelA: string;
-  labelB: string;
-  showCompare: boolean;
-  showEditShift: boolean;
-  evaluation: EvaluationPair;
-  baseEvaluation: EvaluationPair;
-  forkBusy: boolean;
-}): ReactNode {
-  const curA = Math.round(props.evaluation.primary.wdl.win * 100);
-  const curB = Math.round(props.evaluation.compare.wdl.win * 100);
-  const baseA = Math.round(props.baseEvaluation.primary.wdl.win * 100);
-  const drawPct = Math.round(props.evaluation.primary.wdl.draw * 100);
-
-  if (props.showEditShift) {
-    return (
-      <div className="px-3 py-2.5 border-b border-[var(--border)] bg-[var(--fork-soft)]/30 flex flex-col gap-1.5">
-        <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[var(--fork)]">
-          <span>Hero Win Estimate · Edit Shift</span>
-          {props.forkBusy ? <span className="tabular">Re-scoring…</span> : null}
-        </div>
-        <WinEstimateBar label={`Before edit (${props.labelA})`} winPct={baseA} barColor="#d97706" />
-        <WinEstimateBar
-          label={`After edit (${props.labelA})`}
-          winPct={curA}
-          barColor="var(--fork-fill)"
-          delta={curA - baseA}
-        />
-      </div>
-    );
-  }
-
-  return (
-    <div className="px-3 py-2.5 border-b border-[var(--border)] flex flex-col gap-1.5">
-      <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[var(--text-3)]">
-        <span>Hero Win Estimate</span>
-        <span className="tabular text-[var(--text-2)]">
-          {drawPct > 0 ? `${drawPct}% Draw` : `${Math.max(0, 100 - curA)}% Loss`}
-        </span>
-      </div>
-      <WinEstimateBar
-        label={props.labelA}
-        winPct={curA}
-        barColor="var(--accent)"
-        delta={props.showCompare ? curA - curB : undefined}
-      />
-      {props.showCompare ? (
-        <WinEstimateBar label={props.labelB} winPct={curB} barColor="#d97706" />
-      ) : null}
-    </div>
-  );
 }
 
 function BranchStrip(props: {
@@ -880,8 +791,10 @@ export function TabletopDock(props: TabletopDockProps): ReactNode {
   const labelA = formatCheckpointShort(props.ckptA, props.checkpoints, props.runId);
   const labelB = formatCheckpointShort(props.ckptB, props.checkpoints, props.runId);
   const winDelta =
-    Math.round(props.evaluation.primary.wdl.win * 100) -
-    Math.round(props.evaluation.compare.wdl.win * 100);
+    props.evaluation.primary.wdl && props.evaluation.compare.wdl
+      ? Math.round(props.evaluation.primary.wdl.win * 100) -
+        Math.round(props.evaluation.compare.wdl.win * 100)
+      : 0;
   const allWarnings = [...(props.evaluation.warnings ?? []), ...props.forkWarnings];
 
   return (

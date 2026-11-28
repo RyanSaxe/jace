@@ -20,7 +20,6 @@ from managym.enums import ActionEnum, ActionSpaceEnum, ZoneEnum
 __all__ = (
     "PovMode",
     "format_action_for_event",
-    "heuristic_win_estimate",
     "non_permanent_card_names",
     "seat_aligned_life",
     "seat_aligned_obs",
@@ -50,12 +49,10 @@ def _is_spell_only_def(entry: object) -> str | None:
 
 @cache
 def non_permanent_card_names() -> frozenset[str]:
-    try:
-        raw_defs = json.loads(managym.card_definitions_json())
-    except (RuntimeError, ValueError, json.JSONDecodeError):
-        return frozenset()
+    raw_defs = json.loads(managym.card_definitions_json())
     if not isinstance(raw_defs, list):
-        return frozenset()
+        msg = f"expected list from managym.card_definitions_json(), got {type(raw_defs).__name__}"
+        raise TypeError(msg)
     return frozenset(name for entry in raw_defs if (name := _is_spell_only_def(entry)) is not None)
 
 
@@ -436,23 +433,6 @@ def seat_aligned_obs(
 def seat_aligned_life(obs: managym.Observation, *, hero_seat: int = 0) -> tuple[int, int]:
     hero_pack, opp_pack = seat_aligned_obs(obs, hero_seat=hero_seat)
     return int(hero_pack[0].life), int(opp_pack[0].life)
-
-
-def heuristic_win_estimate(obs: managym.Observation, *, hero_seat: int = 0) -> float:
-    hero_pack, opp_pack = seat_aligned_obs(obs, hero_seat=hero_seat)
-    life_diff = int(hero_pack[0].life) - int(opp_pack[0].life)
-    hero_pow = sum(
-        int(p.characteristics.power or 0) + int(p.characteristics.toughness or 0)
-        for p in hero_pack[1]
-        if p.characteristics.card_types.is_creature
-    )
-    opp_pow = sum(
-        int(p.characteristics.power or 0) + int(p.characteristics.toughness or 0)
-        for p in opp_pack[1]
-        if p.characteristics.card_types.is_creature
-    )
-    score = 0.5 + 0.015 * life_diff + 0.012 * (hero_pow - opp_pow)
-    return round(max(0.05, min(0.95, score)), 4)
 
 
 def _format_phase_step(obs: managym.Observation, space_kind: str) -> tuple[str, str]:

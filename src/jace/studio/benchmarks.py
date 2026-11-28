@@ -780,7 +780,7 @@ class BenchmarkService:
         probs_list, wdls_list, _, _ = self._inference.evaluate_batch_full(
             [obs], run_id=run_id, checkpoint_name=eval_ref, hero_seats=[acting_seat]
         )
-        root_v = _as_float(wdls_list[0].get("win"), 0.5) if wdls_list else 0.5
+        wdl_first = wdls_list[0] if wdls_list else None
         action_indices = _pick_top_action_indices(probs_list[0] if probs_list else [], len(legal_actions))
         outcomes = _run_paired_crn_outcomes(
             env,
@@ -802,6 +802,7 @@ class BenchmarkService:
             max_plies=_PROMOTE_MAX_PLIES,
             min_margin=min_margin,
         )
+        root_v = _as_float(wdl_first.get("win"), ver.best_playout_wr) if wdl_first is not None else ver.best_playout_wr
         if not ver.admitted:
             detail = (
                 f"Margin {ver.margin * 100:+.1f}% "

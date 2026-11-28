@@ -251,18 +251,12 @@ def _execute_playout_branches(
     max_plies: int,
     step_errors: tuple[type[BaseException], ...],
 ) -> tuple[str, str | None]:
-    use_model = bool(model_ref) and model_ref != "heuristic" and engine.can_load_checkpoint(run_id, model_ref)
-    if use_model:
-        return _step_branches_model(
-            branches, engine=engine, run_id=run_id, model_ref=model_ref, max_plies=max_plies, step_errors=step_errors
-        )
-    _step_branches_heuristic(branches, max_plies=max_plies, step_errors=step_errors)
-    warning = (
-        f"Checkpoint '{model_ref}' not found; fell back to Heuristic."
-        if model_ref and model_ref != "heuristic"
-        else None
+    if model_ref == "heuristic":
+        _step_branches_heuristic(branches, max_plies=max_plies, step_errors=step_errors)
+        return "cpu", None
+    return _step_branches_model(
+        branches, engine=engine, run_id=run_id, model_ref=model_ref, max_plies=max_plies, step_errors=step_errors
     )
-    return "cpu", warning
 
 
 def run_action_playouts(
@@ -405,17 +399,18 @@ def _build_compare_row(
     pos: _SampledPosition,
     *,
     probs_a: list[float],
-    wdl_a: dict[str, float],
+    wdl_a: dict[str, float] | None,
     probs_b: list[float],
-    wdl_b: dict[str, float],
+    wdl_b: dict[str, float] | None,
     diff: dict[str, object],
 ) -> dict[str, object]:
     legal_actions = serialize_legal_actions(pos.obs, hero_seat=pos.hero_seat)
     top_action_a, top_prob_a = _top_action_summary(legal_actions, probs_a)
     top_action_b, top_prob_b = _top_action_summary(legal_actions, probs_b)
     hero_life, opp_life = seat_aligned_life(pos.obs, hero_seat=pos.hero_seat)
-    win_a = float(wdl_a["win"])
-    win_b = float(wdl_b["win"])
+    win_a = float(wdl_a["win"]) if wdl_a is not None else None
+    win_b = float(wdl_b["win"]) if wdl_b is not None else None
+    win_delta = round(win_b - win_a, 4) if (win_a is not None and win_b is not None) else None
     actor_side = "hero" if int(pos.obs.agent.player_index) == pos.hero_seat else "opp"
     return {
         "run_id": pos.game.run_id,
@@ -435,7 +430,7 @@ def _build_compare_row(
         "top_prob_b": top_prob_b,
         "win_a": win_a,
         "win_b": win_b,
-        "win_delta": round(win_b - win_a, 4),
+        "win_delta": win_delta,
         "hero_life": hero_life,
         "opp_life": opp_life,
         "key_cards": list(pos.game.key_cards),
@@ -537,10 +532,8 @@ def compare_checkpoints(
     changed = sum(1 for row in rows if row["move_changed"])
     mean_tv = round(sum(float(r["tv"]) for r in rows if isinstance(r["tv"], (int, float))) / total, 4)
     mean_kl = round(sum(float(r["kl"]) for r in rows if isinstance(r["kl"], (int, float))) / total, 4)
-    mean_delta = round(
-        sum(float(r["win_delta"]) for r in rows if isinstance(r["win_delta"], (int, float))) / total,
-        4,
-    )
+    delta_vals = [float(r["win_delta"]) for r in rows if isinstance(r["win_delta"], (int, float))]
+    mean_delta = round(sum(delta_vals) / len(delta_vals), 4) if delta_vals else None
     warnings = [w for w in (warn_a, warn_b) if w]
     device = dev_a if dev_a != "cpu" else dev_b
     return {

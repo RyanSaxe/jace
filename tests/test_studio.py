@@ -449,9 +449,9 @@ def test_dynamic_metrics_config_tags_truthful_counts_and_global_checkpoints(tmp_
         encoding="utf-8",
     )
 
-    (run_a / "checkpoints" / "iter-0050.safetensors").write_bytes(b"a50")
-    (run_a / "checkpoints" / "iter-0100.safetensors").write_bytes(b"a100")
-    (run_b / "checkpoints" / "iter-0050.safetensors").write_bytes(b"b50")
+    _save_tiny_checkpoint(run_a / "checkpoints" / "iter-0050.safetensors", seed=1)
+    _save_tiny_checkpoint(run_a / "checkpoints" / "iter-0100.safetensors", seed=2)
+    _save_tiny_checkpoint(run_b / "checkpoints" / "iter-0050.safetensors", seed=3)
 
     client = TestClient(create_app(StudioConfig(runs_dir=tmp_path, allow_scryfall_network=False)))
     catalog = client.get("/api/runs").json()
@@ -775,3 +775,85 @@ def test_compare_models_and_watchlist_patch(tmp_path: Path) -> None:
     assert pitem["tag"] == "blunder"
     assert pitem["summary"] == "Turn 1 decision"
     assert client.patch("/api/watchlist/nonexistent-id", json={"note": "x"}).status_code == 404
+
+
+def test_studio_fails_fast_on_missing_checkpoint_and_never_fabricates_heuristic_eval(tmp_path: Path) -> None:
+    runs_dir = _make_fixture_runs(tmp_path)
+    client = TestClient(create_app(StudioConfig(runs_dir=runs_dir, allow_scryfall_network=False)))
+
+    # Unscored run without checkpoints must not fabricate timeline win probabilities.
+    overview = client.get(
+        "/api/game-detail",
+        params={"run_id": "v2-test/run-alpha", "iteration": 100, "game_idx": 0},
+    ).json()
+    assert overview["eval_source"] == "none"
+    assert all(pt["eval_win"] is None for pt in overview["timeline"])
+
+    # Explicit "heuristic" returns a real 1-hot managym.Heuristic action and no fake WDL.
+    heur_step = client.get(
+        "/api/game-step",
+        params={
+            "run_id": "v2-test/run-alpha",
+            "iteration": 100,
+            "game_idx": 0,
+            "step": 2,
+            "pov": "omniscient",
+            "ckpt_a": "heuristic",
+        },
+    )
+    assert heur_step.status_code == 200
+    primary = heur_step.json()["evaluation"]["primary"]
+    assert primary["wdl"] is None
+    assert set(primary["probs"]).issubset({0.0, 1.0})
+    assert sum(primary["probs"]) == 1.0
+
+    # Missing checkpoints fail fast with HTTP 404 across every evaluation endpoint.
+    missing_step = client.get(
+        "/api/game-step",
+        params={
+            "run_id": "v2-test/run-alpha",
+            "iteration": 100,
+            "game_idx": 0,
+            "step": 2,
+            "ckpt_a": "iter-9999",
+        },
+    )
+    assert missing_step.status_code == 404
+
+    missing_playout = client.post(
+        "/api/playout",
+        json={
+            "run_id": "v2-test/run-alpha",
+            "iteration": 100,
+            "game_idx": 0,
+            "step": 2,
+            "pov": "omniscient",
+            "model_ref": "iter-9999",
+            "deals": 2,
+        },
+    )
+    assert missing_playout.status_code == 404
+
+    missing_matrix = client.post(
+        "/api/matrix",
+        json={
+            "run_id": "v2-test/run-alpha",
+            "iteration": 100,
+            "game_idx": 0,
+            "step": 2,
+            "pov": "omniscient",
+            "models": ["iter-9999"],
+        },
+    )
+    assert missing_matrix.status_code == 404
+
+    missing_compare = client.post(
+        "/api/compare",
+        json={
+            "ckpt_a": "v2-test/run-alpha::iter-9999",
+            "ckpt_b": "heuristic",
+            "sample_count": 2,
+            "run_id": "v2-test/run-alpha",
+        },
+    )
+    assert missing_compare.status_code == 404

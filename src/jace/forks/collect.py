@@ -175,10 +175,19 @@ def _batched_probs(
     return [item for item in results if item is not None]
 
 
+def _engine_step_errors() -> tuple[type[BaseException], ...]:
+    panics = tuple(cls for cls in BaseException.__subclasses__() if cls.__name__ == "PanicException")
+    return (*panics, managym.ObservationCapacity, RuntimeError)
+
+
 def _safe_step(env: managym.Env, action: int) -> tuple[managym.Observation | None, bool, bool]:
     try:
         obs, _, terminated, truncated, _ = env.step(action)
-    except (RuntimeError, ValueError, KeyError, IndexError):
+    except _engine_step_errors():
+        return None, True, True
+    except ValueError as exc:
+        if "observation capacity exceeded" not in str(exc).lower():
+            raise
         return None, True, True
     return obs, bool(terminated or truncated or env.is_game_over()), False
 
