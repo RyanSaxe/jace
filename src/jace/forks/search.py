@@ -90,6 +90,7 @@ class SearchConfig:
     max_plies: int = 240
     temperature: float = 0.0
     prior_only: bool = False
+    prior_alpha: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,12 +509,27 @@ def _action_stats(scores: Sequence[float]) -> tuple[float, tuple[float, float]]:
     return mean_v, (max(0.0, mean_v - half), min(1.0, mean_v + half))
 
 
-def _select_action(values: Sequence[float], *, priors: Sequence[float], temperature: float, seed: int) -> int:
+_MIN_PRIOR_PROB = 1e-8
+
+
+def _mmd_scores(values: Sequence[float], *, priors: Sequence[float], prior_alpha: float) -> list[float]:
+    if prior_alpha <= 0.0:
+        return list(values)
+    return [
+        values[i] + prior_alpha * math.log(max(_MIN_PRIOR_PROB, priors[i] if i < len(priors) else _MIN_PRIOR_PROB))
+        for i in range(len(values))
+    ]
+
+
+def _select_action(
+    values: Sequence[float], *, priors: Sequence[float], temperature: float, seed: int, prior_alpha: float = 0.0
+) -> int:
+    scores = _mmd_scores(values, priors=priors, prior_alpha=prior_alpha)
     if temperature <= 0.0:
-        return max(range(len(values)), key=lambda i: (values[i], priors[i] if i < len(priors) else 0.0))
-    hi = max(values)
-    weights = [math.exp((v - hi) / temperature) for v in values]
-    return random.Random(seed ^ _TIE_XOR).choices(range(len(values)), weights=weights, k=1)[0]
+        return max(range(len(scores)), key=lambda i: (scores[i], priors[i] if i < len(priors) else 0.0))
+    hi = max(scores)
+    weights = [math.exp((v - hi) / temperature) for v in scores]
+    return random.Random(seed ^ _TIE_XOR).choices(range(len(scores)), weights=weights, k=1)[0]
 
 
 def format_pin_materialization_warnings(unmaterialized_pins: set[str]) -> tuple[str, ...]:
@@ -574,7 +590,9 @@ def run_local_search(
             per_act[b.action_idx].append(_terminal_score(b.env, hero_idx=hero, leaf_value=b.leaf_value))
     stats = [_action_stats(s) for s in per_act]
     vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
-    chosen = _select_action(vals, priors=priors, temperature=config.temperature, seed=seed)
+    chosen = _select_action(
+        vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
+    )
     ms = (time.perf_counter() - t0) * 1000.0
     warnings = format_pin_materialization_warnings(unmaterialized_pins)
     return SearchResult(chosen, vals, ci95, tuple(priors), len(worlds), config.horizon_plies, ms, warnings)

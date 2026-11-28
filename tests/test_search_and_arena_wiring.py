@@ -22,6 +22,7 @@ from jace.forks.arena import fit_arena_format_prior, run_search_arena_match
 from jace.forks.arena import main as search_arena_main
 from jace.forks.search import (
     SearchConfig,
+    _select_action,
     build_belief_from_obs,
     extract_public_belief_inputs,
     extract_revealed_hand_cards,
@@ -341,3 +342,14 @@ def test_extract_revealed_hand_cards_and_auto_pin_in_build_belief() -> None:
     belief, revealed = build_belief_from_obs(obs, prior=prior, hero_seat=hero_seat, prior_only=True)
     assert float(belief.hand_probs.sum().item()) == pytest.approx(float(belief.opp_hand_size), abs=1e-4)
     assert revealed.shape == (len(prior.card_names),)
+
+
+def test_mmd_regularized_search_action_selection() -> None:
+    # Action 0 has a strong policy prior (0.90) vs action 1 (0.10), while noisy search slightly favors action 1.
+    values = (0.50, 0.54)
+    priors = (0.90, 0.10)
+    assert _select_action(values, priors=priors, temperature=0.0, seed=1, prior_alpha=0.0) == 1
+    # With MMD KL pull alpha=0.05, 0.05 * log(0.9/0.1) ~= +0.11 > +0.04 noise gap -> keeps strong prior action 0.
+    assert _select_action(values, priors=priors, temperature=0.0, seed=1, prior_alpha=0.05) == 0
+    # A decisive tactical swing (+0.30 win prob) still overrides the policy prior cleanly.
+    assert _select_action((0.40, 0.70), priors=priors, temperature=0.0, seed=1, prior_alpha=0.05) == 1
