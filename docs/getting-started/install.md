@@ -37,9 +37,8 @@ Writes to `../jace-runs/v2-ten-deck-lab/smoke/` (`--runs-dir` overrides).
 
 ## 17Lands data
 
-`jace.train.full_data`, `jace.pretrain.draft`, and `jace.pretrain.decks` read
-17Lands exports and MTGJSON attributes via
-[spells](https://github.com/oelarnes/spells):
+`jace.train.full_data` and `jace.data` read 17Lands exports and MTGJSON
+attributes via [spells](https://github.com/oelarnes/spells):
 
 ```sh
 uv run spells add TLA

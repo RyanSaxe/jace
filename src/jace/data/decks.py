@@ -6,8 +6,8 @@ build the player used in the most games, and on a tie the one with the
 lowest `build_index`, so each draft gives one example. The wins and losses
 include every game of the event, whichever build the player used in it.
 
-The deck score and the deck builder train on these decks in
-`jace.pretrain.decks`. Nothing in this module trains a model.
+Downstream trainers read these cached decks from disk. Nothing in this
+module trains a model.
 """
 
 from dataclasses import dataclass

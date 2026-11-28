@@ -50,8 +50,8 @@ decks = load_decks(data.games, pool=cards.pool, cache_dir=cache_dir, held_out_sh
   (`jace.data.store.SPLIT_KEYS`). Drafts with
   `split_key < round(held_out_share * SPLIT_KEYS)` (`0.1` default) stay held out
   across `load_drafts`, `load_decks`, and `load_human_deck_catalog`.
-- **No usage stats in card vectors.** `cards.ata` is used only by the untrained
-  earliest-pick baseline in `jace.pretrain.draft`.
+- **No usage stats in card vectors.** `cards.ata` is kept as metadata for
+  offline analysis and is never fed into card program encodings.
 - **Deck extraction (`load_decks`).** Keeps one deck per draft (most-played
   `build_index`, lowest index on ties) with `pools = decks + sideboards` and
   event `wins`/`losses`.

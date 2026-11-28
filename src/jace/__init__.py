@@ -2,9 +2,9 @@
 
 The package separates pure RL algorithms (`jace.rl`), rollout collection (`jace.collect`),
 evaluation and decision forensics (`jace.eval`), counterfactual forks (`jace.forks`),
-run storage (`jace.storage`), supervised pretraining (`jace.pretrain`), gameplay training
-CLIs (`jace.train`), and Limited domain modules (`jace.data`, `jace.cards`, `jace.draft`,
-`jace.decks`, `jace.modules`) behind import boundaries enforced by pre-commit and CI.
+run storage (`jace.storage`), gameplay training CLIs (`jace.train`), and leaf data/card
+modules (`jace.data`, `jace.cards`, `jace.modules`, `jace.manabot_seam`) behind import
+boundaries enforced by pre-commit and CI.
 Nothing is exported from the package root so callers import the subpackage they need directly.
 """
 

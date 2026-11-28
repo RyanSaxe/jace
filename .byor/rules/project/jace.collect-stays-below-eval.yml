@@ -1,7 +1,7 @@
 id: jace.collect-stays-below-eval
 language: Python
 severity: error
-message: jace.collect must not import jace.eval, jace.forks, jace.pretrain, or jace.train.
+message: jace.collect must not import jace.eval, jace.forks, or jace.train.
 files:
   - src/jace/collect/**
 rule:
@@ -9,26 +9,26 @@ rule:
     - kind: import_from_statement
       has:
         field: module_name
-        regex: ^jace\.(eval|forks|pretrain|train)(\.|$)
+        regex: ^jace\.(eval|forks|train)(\.|$)
     - kind: import_statement
       has:
         any:
           - kind: dotted_name
-            regex: ^jace\.(eval|forks|pretrain|train)(\.|$)
+            regex: ^jace\.(eval|forks|train)(\.|$)
           - kind: aliased_import
             has:
               kind: dotted_name
-              regex: ^jace\.(eval|forks|pretrain|train)(\.|$)
+              regex: ^jace\.(eval|forks|train)(\.|$)
 metadata:
   byor:
     rationale: >
       jace.eval and jace.forks build on jace.collect for agents and deck
-      loading. Keeping jace.collect strictly below eval, forks, pretrain, and
-      train enforces an acyclic gameplay layer without circular imports.
+      loading. Keeping jace.collect strictly below eval, forks, and train
+      enforces an acyclic gameplay layer without circular imports.
     agent_prompt: >
-      Do not import jace.eval, jace.forks, jace.pretrain, or jace.train from
-      jace.collect. Pass evaluation hooks, deals, or fork helpers in as
-      arguments from the calling layer instead.
+      Do not import jace.eval, jace.forks, or jace.train from jace.collect.
+      Pass evaluation hooks, deals, or fork helpers in as arguments from the
+      calling layer instead.
     tags:
       - python
       - jace
