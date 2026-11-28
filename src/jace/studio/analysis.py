@@ -14,9 +14,9 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import managym
 from managym.enums import ActionSpaceEnum
 
+from jace.eval.players import is_registered_player, open_player
 from jace.studio.index import GameQuery
 from jace.studio.replay import (
     engine_step_errors,
@@ -28,6 +28,8 @@ from jace.studio.replay import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import managym
 
     from jace.studio.index import GameRecordSummary, StudioIndex
     from jace.studio.inference import InferenceEngine
@@ -153,26 +155,29 @@ def _step_playout_branch(
     branch.done = bool(done or truncated or branch.env.is_game_over())
 
 
-def _step_branches_heuristic(
+def _step_branches_registered_player(
     branches: list[_PlayoutBranch],
     *,
+    player_ref: str,
+    seed: int,
     max_plies: int,
     step_errors: tuple[type[BaseException], ...],
 ) -> None:
-    heuristic = managym.Heuristic()
-    for _ in range(max_plies):
-        active = [b for b in branches if not b.done and b.obs is not None]
-        if not active:
-            break
-        for branch in active:
-            obs = branch.obs
-            if obs is None:
-                continue
-            try:
-                chosen = int(heuristic.select_action(obs))
-            except step_errors:
-                chosen = 0
-            _step_playout_branch(branch, chosen, step_errors=step_errors)
+    with open_player(player_ref, seed=seed, deterministic=True) as player:
+        for _ in range(max_plies):
+            active = [b for b in branches if not b.done and b.obs is not None]
+            if not active:
+                break
+            for branch in active:
+                obs = branch.obs
+                if obs is None:
+                    continue
+                try:
+                    chosen = int(player.select_action(obs, env=branch.env))
+                except step_errors:
+                    branch.obs, branch.done, branch.errored = None, True, True
+                    continue
+                _step_playout_branch(branch, chosen, step_errors=step_errors)
 
 
 def _step_branches_model(
@@ -248,11 +253,18 @@ def _execute_playout_branches(
     *,
     run_id: str,
     model_ref: str,
+    seed: int,
     max_plies: int,
     step_errors: tuple[type[BaseException], ...],
 ) -> tuple[str, str | None]:
-    if model_ref == "heuristic":
-        _step_branches_heuristic(branches, max_plies=max_plies, step_errors=step_errors)
+    if is_registered_player(model_ref):
+        _step_branches_registered_player(
+            branches,
+            player_ref=model_ref,
+            seed=seed,
+            max_plies=max_plies,
+            step_errors=step_errors,
+        )
         return "cpu", None
     return _step_branches_model(
         branches, engine=engine, run_id=run_id, model_ref=model_ref, max_plies=max_plies, step_errors=step_errors
@@ -295,7 +307,13 @@ def run_action_playouts(
         seed=seed,
     )
     device, warning = _execute_playout_branches(
-        engine, branches, run_id=run_id, model_ref=model_ref, max_plies=max_plies, step_errors=engine_step_errors()
+        engine,
+        branches,
+        run_id=run_id,
+        model_ref=model_ref,
+        seed=seed,
+        max_plies=max_plies,
+        step_errors=engine_step_errors(),
     )
     grouped: dict[int, list[_PlayoutBranch]] = {idx: [] for idx in chosen_indices}
     for branch in branches:

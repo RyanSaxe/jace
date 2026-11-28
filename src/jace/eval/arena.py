@@ -26,7 +26,8 @@ import numpy as np
 
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.deals import Deal, build_deals, build_human_deals, wilson_interval
-from jace.eval.parallel import PlayerSpec, play_deals_parallel, summarize_paired_deals
+from jace.eval.parallel import play_deals_parallel, summarize_paired_deals
+from jace.eval.players import PlayerSpec, resolve_player_spec
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -538,31 +539,6 @@ def solve_bradley_terry(
         )
     ratings.sort(key=lambda item: (-item.elo, item.player_id))
     return ratings
-
-
-def _resolve_single_path(raw: str, *, runs_dir: Path | None) -> Path:
-    candidate = Path(raw)
-    if candidate.exists():
-        return candidate
-    if runs_dir is not None and (runs_dir / raw).exists():
-        return runs_dir / raw
-    msg = f"checkpoint path not found: {raw}"
-    raise FileNotFoundError(msg)
-
-
-def resolve_player_spec(spec: str, *, runs_dir: Path | None = None) -> PlayerSpec:
-    cleaned = spec.strip()
-    if cleaned == "heuristic":
-        return "heuristic"
-    if cleaned == "random":
-        return "random"
-    if "," in cleaned:
-        parts = [part.strip() for part in cleaned.split(",") if part.strip()]
-        if not parts:
-            msg = f"empty ensemble spec: {spec!r}"
-            raise ValueError(msg)
-        return tuple(_resolve_single_path(part, runs_dir=runs_dir) for part in parts)
-    return _resolve_single_path(cleaned, runs_dir=runs_dir)
 
 
 def _build_arena_deals(runs_dir: Path, *, deals: int, seed: int, decks_path: Path | None) -> list[Deal]:

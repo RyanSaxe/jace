@@ -14,9 +14,10 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal, Protocol, Self, runtime_checkable
 
 import managym
+import torch
 from managym.disclosure import DecklistDisclosure
 from managym.recording import ScalarCapture
 
@@ -39,6 +40,7 @@ __all__ = (
 )
 
 _WILSON_Z = 1.959963984540054
+_WDL_CLASSES = 3
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -105,6 +107,14 @@ class MatchScore:
 type PlayerFn = Callable[[managym.Observation], int]
 
 
+@runtime_checkable
+class _EnvAwarePlayer(Protocol):
+    def select_action(self, obs: managym.Observation, *, env: managym.Env | None = None) -> int: ...
+
+
+type Playable = PlayerFn | _EnvAwarePlayer
+
+
 class PolicyPlayer:
     """Inference-scoped `ActorCritic` player that caches the card catalog across games.
 
@@ -152,6 +162,24 @@ class PolicyPlayer:
         else:
             action = self._rng.choices(range(len(probs)), weights=probs, k=1)[0]
         return action, probs, value
+
+    def evaluate_wdl(self, obs: managym.Observation) -> dict[str, float] | None:
+        if self._scope is None:
+            msg = "PolicyPlayer must be entered as a context manager before evaluation"
+            raise RuntimeError(msg)
+        if not self._obs_space.one_token:
+            return None
+        count = len(obs.action_space.actions)
+        space = self._obs_space
+        if count > space.config.max_actions:
+            space = ObservationSpace(space.config.model_copy(update={"max_actions": count}))
+        batch = managym.encode_observation_batch([obs], space.layout, space.config.action_overflow)
+        with torch.no_grad():
+            _, value_out = self._scope.agent.forward_distribution(self._scope.prepare(batch))
+        if value_out.shape[-1] != _WDL_CLASSES:
+            return None
+        row = torch.softmax(value_out, dim=-1)[0].cpu().tolist()
+        return {"win": round(float(row[2]), 4), "draw": round(float(row[1]), 4), "loss": round(float(row[0]), 4)}
 
     def __call__(self, obs: managym.Observation) -> int:
         action, _, _ = self.evaluate(obs)
@@ -321,20 +349,23 @@ def wilson_interval(wins: float, total: int) -> tuple[float, float]:
     return max(0.0, center - half), min(1.0, center + half)
 
 
+def _choose_action(player: Playable, obs: managym.Observation, *, env: managym.Env) -> int:
+    if isinstance(player, _EnvAwarePlayer):
+        return int(player.select_action(obs, env=env))
+    return int(player(obs))
+
+
 def _play_leg(
     deal: Deal,
     *,
-    seat0: PlayerFn,
-    seat1: PlayerFn,
+    seat0: Playable,
+    seat1: Playable,
     games_path: Path | None,
     player_names: tuple[str, str],
     max_actions: int,
 ) -> tuple[int | None, int, int]:
     setup = deal.game_setup(swapped=False)
-    use_memory = bool(
-        (isinstance(seat0, (PolicyPlayer, EnsemblePolicyPlayer)) and seat0.needs_decision_memory)
-        or (isinstance(seat1, (PolicyPlayer, EnsemblePolicyPlayer)) and seat1.needs_decision_memory)
-    )
+    use_memory = bool(getattr(seat0, "needs_decision_memory", False) or getattr(seat1, "needs_decision_memory", False))
     env = managym.Env(seed=deal.seed, skip_trivial=True, decision_memory=use_memory)
     capture = (
         ScalarCapture(
@@ -357,7 +388,7 @@ def _play_leg(
         truncated = False
         while not terminal and not truncated and decisions < max_actions:
             seat = env.current_agent_index()
-            action = seat0(obs) if seat == 0 else seat1(obs)
+            action = _choose_action(seat0 if seat == 0 else seat1, obs, env=env)
             obs, _, terminal, truncated, _ = capture.step(env, action) if capture is not None else env.step(action)
             decisions += 1
             turns = max(turns, int(obs.turn.turn_number))
@@ -378,8 +409,8 @@ def _play_leg(
 
 
 def play_match(
-    player_a: PlayerFn,
-    player_b: PlayerFn,
+    player_a: Playable,
+    player_b: Playable,
     *,
     deals: Sequence[Deal],
     games_path: Path | None = None,
