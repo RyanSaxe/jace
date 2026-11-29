@@ -3,10 +3,10 @@
 ## Setup and checks
 
 ```sh
-uv sync
-prek install               # install local git hooks matching CI
-uv run --locked pytest -q  # unit tests
-prek run --all-files       # run all repository checks
+uv sync --extra studio
+prek install                               # install local git hooks matching CI
+uv run --locked --extra studio pytest -q   # unit tests
+prek run --all-files                       # run all repository checks
 ```
 
 ## Package layout
@@ -16,11 +16,12 @@ each seam exists.
 
 | Package / path | Owns |
 | --- | --- |
-| `jace.train` | Gameplay self-play CLIs (`full_data`, `ten_decks`, `harness`) |
-| `jace.studio` | Local evaluation workbench backend (`app`, `runs`, `index`, `board`, `replay`, `inference`, `analysis`, `benchmarks`, `scryfall`) |
-| `jace.forks` | Counterfactual forks, batched playouts, horizon audits (`collect`, `batch`, `audit`) |
-| `jace.eval` | Mirrored deals, parallel adaptive judging, Arena ledger, forensics, probe diffs (`deals`, `parallel`, `arena`, `report`, `puzzles`, `forensics`, `diffs`) |
-| `jace.collect` | v11 `ActorCritic` factory, deck/curriculum loading, collectors (`agent`, `decks`, `local`, `pool`) |
+| `jace.train` | Gameplay self-play and belief training CLIs (`full_data`, `ten_decks`, `harness`, `belief`, `belief_stream`) |
+| `jace.studio` | Local evaluation workbench backend (`app`, `runs`, `index`, `board`, `replay`, `inference`, `analysis`, `benchmarks`, `belief_api`, `scryfall`) |
+| `jace.forks` | Counterfactual forks, batched playouts, closed-decklist search, search Arena, horizon audits (`collect`, `batch`, `search`, `arena`, `audit`) |
+| `jace.belief` | Pure-tensor opponent belief models, history buffers, override projection, and Turn-0 `V_0` (`types`, `embeddings`, `prior`, `history`, `model`, `project`, `v0`, `aux_head`) |
+| `jace.eval` | Unified player registry, mirrored deals, parallel adaptive judging, Arena ledger, puzzles, forensics, probe diffs (`players`, `deals`, `parallel`, `arena`, `report`, `puzzles`, `forensics`, `diffs`) |
+| `jace.collect` | Closed-decklist `ActorCritic` factory, deck/curriculum loading, collectors (`agent`, `decks`, `local`, `pool`) |
 | `jace.rl` | Pure-tensor RL math (`credit`, `losses`, `select`, `schedules`, `ema`, `pool`, `prefetch`, `diagnostics`) and `loop` |
 | `jace.storage` | Gameplay folders (`gameplay.py`) and locked, SHA-256 verified run records (`pretrain.py`) |
 | `jace.cards` | `CardPool`, `CardRecord`, `CardId`, `Pool`, `Deck`, and `Rarity` |
@@ -34,9 +35,12 @@ each seam exists.
 | Command | Purpose |
 | --- | --- |
 | `uv run python -m jace.train.ten_decks` | 10-deck self-play lab with optional forks |
-| `uv run python -m jace.train.full_data` | Full 17Lands self-play with curricula, snapshots, resume |
+| `uv run python -m jace.train.full_data` | Full 17Lands self-play with curricula, snapshots, optional `--belief-stream`, resume |
+| `uv run python -m jace.train.belief` | Train `FormatPrior`, history-aware `BeliefNet`, and Turn-0 `V_0` |
 | `uv run python -m jace.train.harness` | Warm-start screens and `--eval-only` adaptive head-to-head |
+| `uv run python -m jace.forks.arena` | Mirrored closed-decklist search Arena matches |
 | `uv run python -m jace.eval.arena` | Arena head-to-head matches, Bradley-Terry leaderboard, and reports |
+| `uv run --extra studio python -m jace.studio` | Local FastAPI + React evaluation workbench (Tabletop, Belief/Search, Benchmarks) |
 | `uv run scripts/colab_run.py` | Provision, sync, and stop Colab GPU training sessions |
 
 ## State machines

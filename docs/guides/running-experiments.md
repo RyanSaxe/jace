@@ -9,6 +9,7 @@ Train on the 10 built-in `elemental-world-v2` decks (no external data):
 
 ```sh
 uv run python -m jace.train.ten_decks \
+  --runs-dir ../jace-runs \
   --run-id lab-baseline \
   --updates 150 \
   --num-envs 32 \
@@ -16,8 +17,7 @@ uv run python -m jace.train.ten_decks \
   --eval-every 25
 ```
 
-Outputs go to `<runs-dir>/v2-ten-deck-lab/<run-id>/` (`--runs-dir` defaults to
-`../jace-runs`).
+Outputs go to `<runs-dir>/<experiment>/<run-id>/`.
 
 ## Full-data 17Lands self-play
 
@@ -26,6 +26,7 @@ mirrored evaluation, and atomic resume:
 
 ```sh
 uv run python -m jace.train.full_data \
+  --runs-dir ../jace-runs \
   --run-id tla-self-play \
   --decks-path ../jace-runs/data/decks.pt \
   --updates 600 \
@@ -39,6 +40,7 @@ Resume from `resume-state.pt` (weights, Adam, EMA, `SnapshotPool`):
 
 ```sh
 uv run python -m jace.train.full_data \
+  --runs-dir ../jace-runs \
   --run-id tla-self-play \
   --decks-path ../jace-runs/data/decks.pt \
   --updates 1000 \
@@ -46,7 +48,49 @@ uv run python -m jace.train.full_data \
 ```
 
 Pass `--init-checkpoint <path>` with a new `--run-id` to start a fresh schedule
-from a `.safetensors` checkpoint.
+from a `.safetensors` checkpoint. Add `--belief-stream --belief-aux-weight 0.0`
+to train the history-aware `BeliefNet` and Turn-0 `V_0` online from recorded
+self-play games without perturbing the policy trunk.
+
+## Belief, Turn-0 `V_0`, and search Arena
+
+Train a standalone `FormatPrior`, history-aware `BeliefNet`, and Turn-0
+`MatchupPredictor` (`V_0`) from closed-decklist gameplay:
+
+```sh
+uv run python -m jace.train.belief \
+  --decks-path ../jace-runs/data/decks.pt \
+  --out-dir ../jace-runs/belief/tla \
+  --format tla \
+  --checkpoint path/to/policy.safetensors \
+  --train-games 300 \
+  --val-games 120
+```
+
+Run mirrored Arena head-to-head matches with closed-decklist local search
+(`jace.forks.arena`) or inspect the Bradley-Terry leaderboard
+(`jace.eval.arena`):
+
+```sh
+uv run python -m jace.forks.arena match \
+  --runs-dir ../jace-runs \
+  --format tla \
+  --model-a path/to/policy.safetensors \
+  --model-b path/to/policy.safetensors \
+  --search-worlds 16 \
+  --horizon 24 \
+  --belief-id tla \
+  --deals 50
+
+uv run python -m jace.eval.arena leaderboard --runs-dir ../jace-runs --format tla
+```
+
+Launch Jace Studio to inspect replays, edit counterfactual opponent beliefs, run
+98%-gated local search, and browse Arena leaderboards and puzzles:
+
+```sh
+uv run --extra studio python -m jace.studio --runs-dir ../jace-runs
+```
 
 ## Google Colab GPUs
 
@@ -67,20 +111,20 @@ uv run scripts/colab_run.py \
   --session tla-colab \
   --gpu L4 \
   --decks-path ../jace-runs/data/decks.pt \
-  --backup-dir ../jace-runs/v2-colab/tla-self-play \
+  --backup-dir ../jace-runs/colab/tla-self-play \
   --run-id tla-self-play \
   --dry-run \
   -- \
   --updates 600 \
   --curriculum-stages 90:0,180:200,347:400
 
-# Resume an earlier session on a fresh VM from --backup-dir
+# Resume on a fresh VM from --backup-dir
 uv run scripts/colab_run.py \
   --session tla-colab-resume \
   --gpu L4 \
   --decks-path ../jace-runs/data/decks.pt \
-  --backup-dir ../jace-runs/v2-colab/tla-self-play \
-  --resume-from ../jace-runs/v2-colab/tla-self-play \
+  --backup-dir ../jace-runs/colab/tla-self-play \
+  --resume-from ../jace-runs/colab/tla-self-play \
   --run-id tla-self-play \
   -- \
   --updates 1000
@@ -95,6 +139,7 @@ uv run scripts/colab_run.py \
 ```sh
 # Warm-start screen with counterfactual forks on declare_attacker
 uv run python -m jace.train.harness \
+  --runs-dir ../jace-runs \
   --run-id fork-screen \
   --init-checkpoint path/to/baseline.safetensors \
   --forks-per-update 32 \
@@ -102,6 +147,7 @@ uv run python -m jace.train.harness \
 
 # Standalone adaptive head-to-head
 uv run python -m jace.train.harness \
+  --runs-dir ../jace-runs \
   --eval-only \
   --candidate path/to/candidate.safetensors \
   --baseline path/to/baseline.safetensors
