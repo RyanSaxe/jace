@@ -513,7 +513,9 @@ function TimelineCurveSvg(props: {
   currentTurn: number;
   onSelectStep: (step: number) => void;
 }): ReactNode {
-  const pts = props.timeline;
+  const pts = props.timeline.filter(
+    (p): p is TimelinePoint & { eval_win: number } => p.eval_win !== null,
+  );
   if (pts.length < 2) return null;
   const stepX = 816 / (pts.length - 1);
   const coords = pts.map((p, i) => ({

@@ -5,6 +5,7 @@ import { type ReactNode, useRef, useState } from "react";
 import { Badge, Button, SegmentedControl } from "@/components/ui/Primitives";
 import { useAbortOnUnmount } from "@/hooks/useStudioData";
 import { cardImageUrl, postCompareModels } from "@/lib/api";
+import { formatMeanShift, formatSignedDelta, formatWinPct } from "@/lib/wdlFormat";
 import type {
   CompareDecisionKindStat,
   ComparePositionRow,
@@ -68,11 +69,6 @@ function clampSamples(raw: string): number {
   return Number.isFinite(n) && n >= 1 ? n : 120;
 }
 
-function signedDelta(delta: number): string {
-  const pts = delta * 100;
-  return `${pts > 0.05 ? "+" : ""}${pts.toFixed(1)}%`;
-}
-
 function shortRef(ref: string): string {
   if (ref === "heuristic") return "Heuristic baseline";
   const parts = ref.split("::");
@@ -130,10 +126,10 @@ function filterAndSort(positions: ComparePositionRow[], filter: FilterState): Co
     })
     .toSorted((a, b) => {
       if (filter.sort === "win_delta_desc") {
-        return Math.abs(b.win_delta) - Math.abs(a.win_delta) || b.tv - a.tv;
+        return Math.abs(b.win_delta ?? 0) - Math.abs(a.win_delta ?? 0) || b.tv - a.tv;
       }
       if (filter.sort === "turn_asc") return a.turn - b.turn || a.step - b.step;
-      return b.tv - a.tv || Math.abs(b.win_delta) - Math.abs(a.win_delta);
+      return b.tv - a.tv || Math.abs(b.win_delta ?? 0) - Math.abs(a.win_delta ?? 0);
     });
 }
 
@@ -178,7 +174,7 @@ function SummaryKpiStrip(props: { result: CompareResponse }): ReactNode {
     ["Sampled Turns", String(r.sampled_positions), ""],
     ["Moves Changed", String(r.moves_changed), `${(r.change_rate * 100).toFixed(1)}%`],
     ["Mean TV", r.mean_tv.toFixed(3), `KL ${r.mean_kl.toFixed(2)}`],
-    ["Mean Win% Shift", `${(r.mean_win_delta * 100).toFixed(1)} pp`, ""],
+    ["Mean Win% Shift", formatMeanShift(r.mean_win_delta), ""],
     ["Device", r.device || "cpu", ""],
   ];
   return (
@@ -281,6 +277,10 @@ function WinScatterChart(props: {
     .map((v) => `M${l} ${t + (1 - v) * ph}H${w - r}M${l + v * pw} ${t}V${h - b}`)
     .join("");
   const dots = props.positions
+    .filter(
+      (p): p is ComparePositionRow & { win_a: number; win_b: number } =>
+        p.win_a !== null && p.win_b !== null,
+    )
     .map((p) => {
       const key = `${p.run_id}:${p.iteration}:${p.game_idx}:${p.step}`;
       const sel = key === props.selectedKey;
@@ -492,7 +492,7 @@ function CompareDiffTable(props: {
                       {row.tv.toFixed(2)}
                     </td>
                     <td className="py-1.5 px-2.5 text-right tabular text-[var(--text-2)]">
-                      {signedDelta(row.win_delta)}
+                      {formatSignedDelta(row.win_delta)}
                     </td>
                   </tr>
                 );
@@ -622,13 +622,12 @@ function PositionPreviewPane(props: {
           >
             <span>
               <span className="text-[var(--accent)] font-semibold">A</span>{" "}
-              {(pos.win_a * 100).toFixed(1)}%
+              {formatWinPct(pos.win_a)}
             </span>
             <span>
-              <span className="text-[var(--warn)] font-semibold">B</span>{" "}
-              {(pos.win_b * 100).toFixed(1)}%{" "}
+              <span className="text-[var(--warn)] font-semibold">B</span> {formatWinPct(pos.win_b)}{" "}
               <span className="text-[10px] text-[var(--text-3)]">
-                ({signedDelta(pos.win_delta)})
+                ({formatSignedDelta(pos.win_delta)})
               </span>
             </span>
           </div>

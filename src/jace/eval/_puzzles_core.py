@@ -20,14 +20,14 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 import managym
 import torch
-from manabot.backends.torch.bot import evaluate_observation
 from managym.enums import ActionEnum, ActionSpaceEnum
+
+from jace.manabot_seam import evaluate_observation
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from manabot.backends.torch.policy import ActorCritic, PolicyInference
-    from manabot.env.observation import ObservationSpace
+    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
 
 __all__ = (
     "PUZZLE_DEFAULT_PLAYOUTS",

@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING, Literal
 import managym
 import numpy as np
 import torch
-from manabot.training.decks import UniformDecks
 from torch import Tensor
 
 from jace.data.store import SPLIT_KEYS
+from jace.manabot_seam import UniformDecks
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

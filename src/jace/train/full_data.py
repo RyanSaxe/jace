@@ -16,6 +16,7 @@ import copy
 import json
 import logging
 import math
+import re
 import sys
 import tempfile
 import time
@@ -27,7 +28,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
 
 from jace.collect.agent import DecisionMemoryKind, build_agent, build_damped_rl_components
 from jace.collect.decks import (
@@ -48,11 +48,14 @@ from jace.eval import (
     evaluate_agent_parallel,
     evaluate_ensemble_parallel,
     paired_score_metrics,
+    parse_opponent_specs,
     play_deals_parallel,
+    resolve_player_spec,
     run_forensics,
     summarize_paired_deals,
 )
 from jace.forks.audit import BatchedForkSpec, add_fork_cli_args, open_batched_fork_hook
+from jace.manabot_seam import load_checkpoint
 from jace.modules import default_device_name
 from jace.rl import (
     EmaWeights,
@@ -81,8 +84,7 @@ from jace.storage.gameplay import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
+    from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "FullDataConfig",
@@ -100,6 +102,7 @@ _PREFLIGHT_MAX_KL = 0.5
 _PREFLIGHT_GRAD_NORM_MULT = 10.0
 _PREFLIGHT_MAX_VRAM_FRAC = 0.9
 _BYTES_PER_GIB = float(1024**3)
+_OPPONENT_SLUG_RE = re.compile(r"[^a-z0-9]+")
 type PrecisionChoice = Literal["auto", "float32", "tf32", "bf16"]
 
 
@@ -166,6 +169,7 @@ class FullDataConfig:
     eval_every: int = 40
     resume_save_every: int = 25
     eval_deals: int = 100
+    eval_opponents: tuple[str, ...] = ("heuristic",)
     forensics_deals: int = 20
     probe_count: int = 64
     record_train_fraction: float = 0.01
@@ -199,6 +203,34 @@ class _TrainingSession:
     pool: SnapshotPool | None
     ema_weights: EmaWeights | None
     records: list[StepRecord]
+
+
+def _evaluate_configured_opponents(
+    ckpt_path: Path,
+    *,
+    cfg: FullDataConfig,
+    held_out_deals: Sequence[Deal],
+    eval_seed: int,
+) -> tuple[dict[str, object], dict[str, object]]:
+    payload_entries: dict[str, object] = {}
+    metric_entries: dict[str, object] = {}
+    for idx, opp_name in enumerate(cfg.eval_opponents):
+        opp_spec = resolve_player_spec(opp_name, runs_dir=cfg.runs_dir)
+        score = summarize_paired_deals(
+            play_deals_parallel(
+                ckpt_path,
+                opp_spec,
+                deals=held_out_deals,
+                num_workers=cfg.eval_workers,
+                seed=eval_seed + idx * 10_000,
+                deterministic=True,
+            )
+        )
+        slug = _OPPONENT_SLUG_RE.sub("_", opp_name.lower()).strip("_") or f"opp_{idx}"
+        key = "held_out_det" if idx == 0 else f"held_out_det_vs_{slug}"
+        payload_entries[key] = asdict(score)
+        metric_entries.update(paired_score_metrics(score, prefix=key))
+    return payload_entries, metric_entries
 
 
 def _evaluate_full_data(
@@ -237,15 +269,8 @@ def _evaluate_full_data(
         ema=ema_weights,
     )
     eval_seed = cfg.seed + iteration * 13
-    paired_det = summarize_paired_deals(
-        play_deals_parallel(
-            ckpt_path,
-            "heuristic",
-            deals=held_out_deals,
-            num_workers=cfg.eval_workers,
-            seed=eval_seed,
-            deterministic=True,
-        )
+    opp_payload, opp_metrics = _evaluate_configured_opponents(
+        ckpt_path, cfg=cfg, held_out_deals=held_out_deals, eval_seed=eval_seed
     )
     games_path = layout.eval_games_path(iteration) if record_games else None
     report = run_forensics(
@@ -259,7 +284,7 @@ def _evaluate_full_data(
     diff = diff_checkpoints(baseline, eval_agent, obs_space=obs_space, probes=probes, top_k=8)
     payload: dict[str, object] = {
         "iteration": iteration,
-        "held_out_det": asdict(paired_det),
+        **opp_payload,
         "forensics": report.to_dict(),
         "diff_from_init": diff.to_dict(),
         "academy": academy_commands(layout, iteration=iteration),
@@ -287,7 +312,7 @@ def _evaluate_full_data(
         {
             "kind": "eval",
             "update": iteration,
-            **paired_score_metrics(paired_det, prefix="held_out_det"),
+            **opp_metrics,
             **live_metrics,
             **ensemble_metrics,
             "win_rate_vs_heuristic": round(report.win_rate, 4),
@@ -353,8 +378,14 @@ def _init_training_state(
     return 1
 
 
+def _validate_eval_opponents(cfg: FullDataConfig) -> None:
+    for opp_name in cfg.eval_opponents:
+        resolve_player_spec(opp_name, runs_dir=cfg.runs_dir)
+
+
 def _run_training_session(cfg: FullDataConfig) -> _TrainingSession:
     logging.getLogger("manabot").setLevel(logging.WARNING)
+    _validate_eval_opponents(cfg)
     torch.manual_seed(cfg.seed)
     catalog = load_human_deck_catalog(cfg.decks_path)
     curriculum_pools = build_curriculum_stage_pools(catalog, spec=cfg.curriculum_stages)
@@ -781,6 +812,11 @@ def _parse_args(argv: Sequence[str] | None) -> FullDataConfig:
     parser.add_argument("--eval-every", type=int, default=40)
     parser.add_argument("--resume-save-every", type=int, default=25)
     parser.add_argument("--eval-deals", type=int, default=100)
+    parser.add_argument(
+        "--eval-opponents",
+        default="heuristic",
+        help="Comma-separated player specs to benchmark against during eval (or 'none').",
+    )
     parser.add_argument("--forensics-deals", type=int, default=20)
     parser.add_argument("--probe-count", type=int, default=64)
     parser.add_argument("--record-train-fraction", type=float, default=0.01)
@@ -793,6 +829,7 @@ def _parse_args(argv: Sequence[str] | None) -> FullDataConfig:
     ns = parser.parse_args(argv)
     fork_spec = BatchedForkSpec.from_namespace(ns)
     raw = {key: val for key, val in vars(ns).items() if not key.startswith("fork")}
+    raw["eval_opponents"] = parse_opponent_specs(raw["eval_opponents"])
     return FullDataConfig(**raw, fork=fork_spec)
 
 

@@ -19,10 +19,10 @@ from typing import TYPE_CHECKING
 
 import managym
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
-from manabot.env.observation import ObservationSpace
 from managym.enums import ActionEnum
 
+from jace.eval.players import is_registered_player, open_player
+from jace.manabot_seam import ObservationSpace, load_checkpoint
 from jace.modules import default_device_name
 from jace.studio.replay import engine_step_errors, non_permanent_card_names, serialize_legal_actions
 from jace.studio.runs import resolve_run_dir
@@ -30,7 +30,7 @@ from jace.studio.runs import resolve_run_dir
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from manabot.backends.torch.policy import ActorCritic, PolicyInference
+    from jace.manabot_seam import ActorCritic, PolicyInference
 
 __all__ = (
     "BranchStepEvent",
@@ -92,34 +92,15 @@ def _normalize_wdl_for_hero(
 
 
 def _format_checkpoint_label(ref: str) -> str:
-    if not ref or ref == "heuristic":
-        return "Heuristic"
+    if not ref:
+        return "Unscored"
+    if is_registered_player(ref):
+        return ref.replace("-", " ").title()
     if "::" in ref:
         run_part, ckpt_part = ref.split("::", 1)
         run_tail = run_part.split("/")[-1]
         return f"{run_tail} · {ckpt_part}"
     return ref
-
-
-def _heuristic_eval(obs: managym.Observation, *, hero_seat: int = 0) -> tuple[list[float], dict[str, float]]:
-    count = max(1, len(obs.action_space.actions))
-    weights = [1.0 / (idx + 1) for idx in range(count)]
-    total = sum(weights)
-    probs = [round(weight / total, 4) for weight in weights]
-    life_diff = int(obs.agent.life) - int(obs.opponent.life)
-    agent_pow = sum(
-        int(p.characteristics.power or 0) for p in obs.agent_permanents if p.characteristics.card_types.is_creature
-    )
-    opp_pow = sum(
-        int(p.characteristics.power or 0) for p in obs.opponent_permanents if p.characteristics.card_types.is_creature
-    )
-    raw_value = max(-0.92, min(0.92, 0.03 * life_diff + 0.04 * (agent_pow - opp_pow)))
-    wdl = _normalize_wdl_for_hero(
-        _scalar_to_wdl(raw_value),
-        acting_seat=int(obs.agent.player_index),
-        hero_seat=hero_seat,
-    )
-    return probs, wdl
 
 
 def _active_obs_space(space: ObservationSpace, max_actions: int) -> ObservationSpace:
@@ -475,28 +456,28 @@ class InferenceEngine:
         run_id: str,
         checkpoint_name: str | None,
         hero_seats: list[int],
-    ) -> tuple[list[list[float]], list[dict[str, float]], str, str | None]:
+    ) -> tuple[list[list[float]], list[dict[str, float] | None], str, str | None]:
         if not obs_list:
             return [], [], "cpu", None
-        if checkpoint_name and checkpoint_name != "heuristic":
-            try:
-                ckpt_path = self._resolve_checkpoint(run_id, checkpoint_name)
-                with self._lock:
-                    cached = self._get_or_load_locked(ckpt_path)
-                    probs, wdls = _forward_batch_full(cached, obs_list, hero_seats=hero_seats)
-                    device = cached.device
-            except (FileNotFoundError, RuntimeError, ValueError) as exc:
-                pairs = [_heuristic_eval(obs, hero_seat=seat) for obs, seat in zip(obs_list, hero_seats, strict=True)]
-                return (
-                    [p for p, _ in pairs],
-                    [w for _, w in pairs],
-                    "cpu",
-                    f"Checkpoint '{checkpoint_name}' fallback to heuristic: {exc}",
-                )
-            else:
-                return probs, wdls, device, None
-        pairs = [_heuristic_eval(obs, hero_seat=seat) for obs, seat in zip(obs_list, hero_seats, strict=True)]
-        return [p for p, _ in pairs], [w for _, w in pairs], "cpu", None
+        if not checkpoint_name:
+            return [[] for _ in obs_list], [None for _ in obs_list], "cpu", None
+        if is_registered_player(checkpoint_name):
+            with open_player(checkpoint_name, runs_dir=self._runs_dir) as player:
+                evaluated = [player.evaluate(obs) for obs in obs_list]
+            probs = [item[0] for item in evaluated]
+            wdls = [
+                _normalize_wdl_for_hero(item[1], acting_seat=int(obs.agent.player_index), hero_seat=seat)
+                if item[1] is not None
+                else None
+                for obs, item, seat in zip(obs_list, evaluated, hero_seats, strict=True)
+            ]
+            return probs, wdls, "cpu", None
+        ckpt_path = self._resolve_checkpoint(run_id, checkpoint_name)
+        with self._lock:
+            cached = self._get_or_load_locked(ckpt_path)
+            probs, wdls = _forward_batch_full(cached, obs_list, hero_seats=hero_seats)
+            device = cached.device
+        return probs, list(wdls), device, None
 
     def evaluate_batch_action_probs(
         self,
@@ -518,16 +499,18 @@ class InferenceEngine:
         checkpoint_name: str | None,
         hero_seat: int,
     ) -> tuple[list[float], str]:
-        if not obs_list:
-            return [], "heuristic"
-        _, wdls, _, warn = self.evaluate_batch_full(
+        if not obs_list or not checkpoint_name:
+            return [], "none"
+        _, wdls, _, _ = self.evaluate_batch_full(
             obs_list,
             run_id=run_id,
             checkpoint_name=checkpoint_name,
             hero_seats=[hero_seat] * len(obs_list),
         )
-        used_model = bool(checkpoint_name) and checkpoint_name != "heuristic" and warn is None
-        return [float(w["win"]) for w in wdls], ("model" if used_model else "heuristic")
+        wins = [float(w["win"]) for w in wdls if w is not None]
+        if not wins:
+            return [], "none"
+        return wins, "model"
 
     def _eval_one(
         self,
@@ -536,12 +519,11 @@ class InferenceEngine:
         run_id: str,
         checkpoint_name: str | None,
         hero_seat: int,
-    ) -> tuple[list[float], dict[str, float], str, str | None]:
+    ) -> tuple[list[float], dict[str, float] | None, str, str | None]:
         probs_list, wdls_list, _, warn = self.evaluate_batch_full(
             [obs], run_id=run_id, checkpoint_name=checkpoint_name, hero_seats=[hero_seat]
         )
-        is_model = bool(checkpoint_name) and checkpoint_name != "heuristic" and warn is None
-        label = checkpoint_name if (is_model and checkpoint_name is not None) else "heuristic"
+        label = checkpoint_name or "none"
         return probs_list[0], wdls_list[0], label, warn
 
     def evaluate_pair(

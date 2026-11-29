@@ -13,37 +13,28 @@ and `paired_score_metrics` for flat metric logging.
 from __future__ import annotations
 
 import copy
-import functools
 import logging
 import math
 import multiprocessing as mp
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint, save_checkpoint
 
-from jace.eval.deals import (
-    Deal,
-    EnsemblePolicyPlayer,
-    PlayerFn,
-    PolicyPlayer,
-    build_deals,
-    elemental_decks,
-    heuristic_player,
-    play_match,
-    random_player,
-)
+from jace.eval.deals import Deal, build_deals, elemental_decks, play_match
+from jace.eval.players import PlayerHandle, PlayerSpec, open_player
+from jace.manabot_seam import save_checkpoint
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     import managym
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
+
+    from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "AdaptiveEvalConfig",
@@ -59,8 +50,6 @@ __all__ = (
     "play_deals_parallel",
     "summarize_paired_deals",
 )
-
-type PlayerSpec = Path | tuple[Path, ...] | Literal["heuristic", "random"]
 
 _Z_95 = 1.959963984540054
 _GAMES_PER_DEAL = 2
@@ -183,80 +172,26 @@ def summarize_paired_deals(results: Sequence[PairedDealResult]) -> PairedMatchSc
     )
 
 
-def _open_spec_player(
-    spec: PlayerSpec,
-    *,
-    seed: int,
-    deterministic: bool,
-) -> tuple[PlayerFn, PolicyPlayer | EnsemblePolicyPlayer | None]:
-    if spec == "heuristic":
-        return heuristic_player(), None
-    if spec == "random":
-        return random_player(seed=seed), None
-    if isinstance(spec, tuple):
-        members = [
-            PolicyPlayer(policy, policy.observation_space, seed=seed + idx, deterministic=deterministic)
-            for idx, path in enumerate(spec)
-            for policy in (load_checkpoint(str(path))[0].eval(),)
-        ]
-        ensemble = EnsemblePolicyPlayer(members, seed=seed, deterministic=deterministic)
-        return ensemble, ensemble
-    policy = load_checkpoint(str(spec))[0].eval()
-    player = PolicyPlayer(policy, policy.observation_space, seed=seed, deterministic=deterministic)
-    return player, player
-
-
-class _TimingCounter:
-    __slots__ = ("decisions", "elapsed_ms")
-
-    def __init__(self) -> None:
+class _TimedPlayerHandle:
+    def __init__(self, inner: PlayerHandle) -> None:
+        self._inner = inner
         self.decisions = 0
         self.elapsed_ms = 0.0
 
-    def reset(self) -> None:
+    @property
+    def needs_decision_memory(self) -> bool:
+        return self._inner.needs_decision_memory
+
+    def reset_timing(self) -> None:
         self.decisions = 0
         self.elapsed_ms = 0.0
 
-    def timed_call(self, fn: PlayerFn, obs: managym.Observation) -> int:
+    def select_action(self, obs: managym.Observation, *, env: managym.Env | None = None) -> int:
         start = time.perf_counter()
-        action = fn(obs)
+        action = self._inner.select_action(obs, env=env)
         self.elapsed_ms += (time.perf_counter() - start) * 1000.0
         self.decisions += 1
         return action
-
-
-class _TimedPolicyPlayer(PolicyPlayer):
-    def __init__(self, inner: PolicyPlayer, counter: _TimingCounter) -> None:
-        self._inner = inner
-        self._counter = counter
-
-    @property
-    def needs_decision_memory(self) -> bool:
-        return self._inner.needs_decision_memory
-
-    def __call__(self, obs: managym.Observation) -> int:
-        return self._counter.timed_call(self._inner, obs)
-
-
-class _TimedEnsemblePlayer(EnsemblePolicyPlayer):
-    def __init__(self, inner: EnsemblePolicyPlayer, counter: _TimingCounter) -> None:
-        self._inner = inner
-        self._counter = counter
-
-    @property
-    def needs_decision_memory(self) -> bool:
-        return self._inner.needs_decision_memory
-
-    def __call__(self, obs: managym.Observation) -> int:
-        return self._counter.timed_call(self._inner, obs)
-
-
-def _wrap_timed_player(fn: PlayerFn, counter: _TimingCounter) -> PlayerFn:
-    if isinstance(fn, PolicyPlayer):
-        return _TimedPolicyPlayer(fn, counter)
-    if isinstance(fn, EnsemblePolicyPlayer):
-        return _TimedEnsemblePlayer(fn, counter)
-    return functools.partial(counter.timed_call, fn)
 
 
 def _eval_worker(
@@ -265,21 +200,15 @@ def _eval_worker(
     spec_a, spec_b, indexed_deals, seed, deterministic, max_actions = args
     logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.set_num_threads(1)
-    fn_a, ctx_a = _open_spec_player(spec_a, seed=seed, deterministic=deterministic)
-    fn_b, ctx_b = _open_spec_player(spec_b, seed=seed + 10_000, deterministic=deterministic)
-    counter_a = _TimingCounter()
-    counter_b = _TimingCounter()
-    timed_a = _wrap_timed_player(fn_a, counter_a)
-    timed_b = _wrap_timed_player(fn_b, counter_b)
     results: list[PairedDealResult] = []
-    if ctx_a is not None:
-        ctx_a.__enter__()
-    if ctx_b is not None:
-        ctx_b.__enter__()
-    try:
+    with ExitStack() as stack:
+        timed_a = _TimedPlayerHandle(stack.enter_context(open_player(spec_a, seed=seed, deterministic=deterministic)))
+        timed_b = _TimedPlayerHandle(
+            stack.enter_context(open_player(spec_b, seed=seed + 10_000, deterministic=deterministic))
+        )
         for deal_idx, deal in indexed_deals:
-            counter_a.reset()
-            counter_b.reset()
+            timed_a.reset_timing()
+            timed_b.reset_timing()
             score = play_match(timed_a, timed_b, deals=(deal,), max_actions=max_actions)
             results.append(
                 PairedDealResult(
@@ -289,17 +218,12 @@ def _eval_worker(
                     draws=score.draws,
                     decisions=round(score.mean_decisions * score.games),
                     turns=round(score.mean_turns * score.games),
-                    decision_ms_a=counter_a.elapsed_ms,
-                    decision_ms_b=counter_b.elapsed_ms,
-                    decisions_a=counter_a.decisions,
-                    decisions_b=counter_b.decisions,
+                    decision_ms_a=timed_a.elapsed_ms,
+                    decision_ms_b=timed_b.elapsed_ms,
+                    decisions_a=timed_a.decisions,
+                    decisions_b=timed_b.decisions,
                 )
             )
-    finally:
-        if ctx_b is not None:
-            ctx_b.__exit__(None, None, None)
-        if ctx_a is not None:
-            ctx_a.__exit__(None, None, None)
     return results
 
 

@@ -1,7 +1,7 @@
 id: jace.leaf-packages-stay-leaf
 language: Python
 severity: error
-message: Leaf packages (cards, data, modules, storage.__init__, storage.pretrain) must not import draft, decks, rl, collect, eval, forks, storage.gameplay, pretrain, or train.
+message: Leaf packages (cards, data, modules, storage.__init__, storage.pretrain) must not import rl, collect, eval, forks, manabot_seam, storage.gameplay, or train.
 files:
   - src/jace/cards/**
   - src/jace/data/**
@@ -13,22 +13,22 @@ rule:
     - kind: import_from_statement
       has:
         field: module_name
-        regex: ^jace\.(draft|decks|rl|collect|eval|forks|storage\.gameplay|pretrain|train)(\.|$)
+        regex: ^jace\.(rl|collect|eval|forks|manabot_seam|storage\.gameplay|train)(\.|$)
     - kind: import_statement
       has:
         any:
           - kind: dotted_name
-            regex: ^jace\.(draft|decks|rl|collect|eval|forks|storage\.gameplay|pretrain|train)(\.|$)
+            regex: ^jace\.(rl|collect|eval|forks|manabot_seam|storage\.gameplay|train)(\.|$)
           - kind: aliased_import
             has:
               kind: dotted_name
-              regex: ^jace\.(draft|decks|rl|collect|eval|forks|storage\.gameplay|pretrain|train)(\.|$)
+              regex: ^jace\.(rl|collect|eval|forks|manabot_seam|storage\.gameplay|train)(\.|$)
 metadata:
   byor:
     rationale: >
       Enforcing a strict acyclic package graph keeps cards, data, shared neural
-      building blocks, and pretraining run tracking reusable across Limited and
-      Constructed without circular dependencies.
+      building blocks, and run tracking reusable across Limited and Constructed
+      without circular dependencies.
     agent_prompt: >
       Do not import higher-level jace packages from this leaf module. Pass
       needed values as arguments from the calling layer instead.

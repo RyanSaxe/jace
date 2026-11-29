@@ -11,6 +11,7 @@ import type {
   GameTarget,
   GamesFilterState,
   RunSummary,
+  TimelinePoint,
 } from "@/lib/types";
 
 const PAGE_SIZE = 50;
@@ -107,8 +108,10 @@ function PreviewCurve(props: {
     );
   }
   const overview = props.overview;
-  if (!overview || overview.timeline.length < 2) return null;
-  const pts = overview.timeline;
+  const pts = (overview?.timeline ?? []).filter(
+    (p): p is TimelinePoint & { eval_win: number } => p.eval_win !== null,
+  );
+  if (!overview || pts.length < 2) return null;
   const w = 310;
   const h = 76;
   const padX = 10;
@@ -121,7 +124,7 @@ function PreviewCurve(props: {
     return Math.abs(p.step - props.turningStep) < bestDiff ? i : best;
   }, 0);
   const turnPt = pts[turnIdx];
-  const sourceLabel = overview.eval_source === "model" ? "Model Win%" : "Est. Win%";
+  const sourceLabel = overview.eval_source === "model" ? "Model Win%" : "Win%";
 
   return (
     <div className="rounded-md border border-[var(--border)] bg-[var(--bg)] p-2">

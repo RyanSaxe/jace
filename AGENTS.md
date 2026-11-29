@@ -30,16 +30,14 @@ storage, and runnable CLIs. Imports flow downward only and are enforced by
 | --- | --- | --- |
 | `src/jace/train/` | Top-level gameplay self-play CLIs (`full_data`, `ten_decks`, `harness`) | Yes |
 | `src/jace/studio/` | Local evaluation workbench backend: FastAPI, DuckDB/Parquet index, `managym` replay, board serialization, playout/compare analysis, Arena/puzzle benchmarks, Scryfall cache, and Fork API (`app`, `runs`, `index`, `board`, `replay`, `inference`, `analysis`, `benchmarks`, `scryfall`) | Yes |
-| `src/jace/pretrain/` | Supervised pretraining CLIs and helpers (`draft`, `decks`, `common`, `formats`, `schedules`, `supervised`, `deck_measures`) | No |
 | `src/jace/forks/` | Counterfactual fork collection, batched playouts, and horizon audits (`collect`, `batch`, `audit`) | Yes |
-| `src/jace/eval/` | Mirrored paired deals, parallel adaptive judging, Bradley-Terry Arena ledger, local report, tactical puzzles, forensics, and probe diffs (`deals`, `parallel`, `arena`, `report`, `puzzles`, `forensics`, `diffs`) | Yes |
+| `src/jace/eval/` | Unified player registry, mirrored paired deals, parallel adaptive judging, Bradley-Terry Arena ledger, local report, tactical puzzles, forensics, and probe diffs (`players`, `deals`, `parallel`, `arena`, `report`, `puzzles`, `forensics`, `diffs`) | Yes |
 | `src/jace/collect/` | v11 `ActorCritic` factory, deck/curriculum loading, and in-process / multi-process collectors (`agent`, `decks`, `local`, `pool`) | Yes |
 | `src/jace/rl/` | Pure-tensor RL math (`credit`, `losses`, `select`, `schedules`, `ema`, `pool`, `prefetch`, `diagnostics`) and collection bridge (`loop`) | Only `loop.py` |
-| `src/jace/draft/` | Booster specs, multi-pod draft state machine, and `DrafterModel` | No |
-| `src/jace/decks/` | `DeckBuilder`, `DeckScore`, `BuildRules`, and batch-sampled deck search | No |
-| `src/jace/storage/` | Gameplay run folders (`gameplay.py`) and file-locked pretraining run records (`pretrain.py`, leaf) | Only `gameplay.py` |
-| `src/jace/cards/` | `CardPool`, program-based `CardEncoder`, and frozen `CardTable` (leaf) | No |
+| `src/jace/storage/` | Gameplay run folders (`gameplay.py`) and file-locked run records (`pretrain.py`, leaf) | Only `gameplay.py` |
+| `src/jace/cards/` | `CardPool`, `CardRecord`, `CardId`, `Pool`, `Deck`, and `Rarity` (leaf) | No |
 | `src/jace/data/` | 17Lands and MTGJSON loaders, deterministic splits, program tokens, and engine `catalog.py` seam (leaf) | Only `catalog.py` |
+| `src/jace/manabot_seam.py` | Sole authorized isolation boundary to upstream `manabot` (retirement seam, leaf) | Yes (`manabot` only) |
 | `src/jace/modules.py` | Shared transformer builder, packed `encode_real`, and device selection (leaf) | No |
 | `scripts/` | Standalone operational scripts with PEP 723 metadata (such as `colab_run.py`) | No |
 

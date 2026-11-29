@@ -19,12 +19,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint, save_checkpoint
+
+from jace.manabot_seam import load_checkpoint, save_checkpoint
 
 if TYPE_CHECKING:
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
-
+    from jace.manabot_seam import ActorCritic, ObservationSpace
     from jace.rl.ema import EmaWeights
     from jace.rl.pool import SnapshotPool, StepRecord
 

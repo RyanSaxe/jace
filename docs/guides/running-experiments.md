@@ -120,26 +120,6 @@ uv run managym academy play \
 uv run managym academy replay path/to/games/eval-iter-0100.jsonl
 ```
 
-## Pretraining drafter and deck models
-
-Download a set (`uv run spells add TLA`), then pretrain the drafter + shared
-`CardEncoder`, followed by `DeckScore` + `DeckBuilder`:
-
-```sh
-# 1. DrafterModel + CardEncoder (caches drafts.pt in --data-dir)
-uv run python -m jace.pretrain.draft \
-  --data-dir ../jace-runs/data \
-  --run-dir ../jace-runs/pretrain \
-  --set TLA
-
-# 2. DeckScore + DeckBuilder on frozen card vectors (caches decks.pt)
-uv run python -m jace.pretrain.decks \
-  --data-dir ../jace-runs/data \
-  --run-dir ../jace-runs/pretrain \
-  --embedding-run ../jace-runs/pretrain/<drafter-run-id> \
-  --set TLA
-```
-
 ## Custom RL loops
 
 `jace.rl` composes plain callables:

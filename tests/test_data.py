@@ -14,16 +14,18 @@ import polars as pl
 import pytest
 import torch
 
-from jace.cards import (
+from jace.cards import CardPool, CardRecord, Rarity
+from jace.data import (
     FIRST_PROGRAM_TOKEN,
     NO_PROGRAM_TOKEN,
     PADDING_TOKEN,
     UNKNOWN_TOKEN,
-    CardPool,
-    CardRecord,
-    Rarity,
+    StaleCacheError,
+    card_table,
+    load_decks,
+    load_drafts,
+    program_tokens,
 )
-from jace.data import StaleCacheError, card_table, load_decks, load_drafts, program_tokens
 
 __all__ = ()
 

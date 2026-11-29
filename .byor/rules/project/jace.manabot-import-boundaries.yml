@@ -1,46 +1,37 @@
 id: jace.manabot-import-boundaries
 language: Python
 severity: error
-message: Only the designated seam modules (jace.data.catalog, jace.rl.loop, jace.collect, jace.eval, jace.forks, jace.storage.gameplay, jace.studio, jace.train) may import manabot or managym.
+message: Only src/jace/manabot_seam.py may import manabot directly.
 files:
   - src/jace/**/*.py
 ignores:
-  - src/jace/data/catalog.py
-  - src/jace/rl/loop.py
-  - src/jace/collect/**
-  - src/jace/eval/**
-  - src/jace/forks/**
-  - src/jace/storage/gameplay.py
-  - src/jace/studio/**
-  - src/jace/train/**
+  - src/jace/manabot_seam.py
 rule:
   any:
     - kind: import_from_statement
       has:
         field: module_name
-        regex: ^(manabot|managym)(\.|$)
+        regex: ^manabot(\.|$)
     - kind: import_statement
       has:
         any:
           - kind: dotted_name
-            regex: ^(manabot|managym)(\.|$)
+            regex: ^manabot(\.|$)
           - kind: aliased_import
             has:
               kind: dotted_name
-              regex: ^(manabot|managym)(\.|$)
+              regex: ^manabot(\.|$)
 metadata:
   byor:
     rationale: >
-      Keeping manabot and managym behind a narrow, explicit seam ensures that
-      jace's pure RL math (jace.rl.credit, losses, select, schedules, ema,
-      pool, prefetch, diagnostics), pretraining loops, and Limited domain
-      models (cards, data, draft, decks, storage.pretrain) stay decoupled,
-      fast to test with plain tensors, and easy to reason about.
+      Isolating every upstream manabot import inside src/jace/manabot_seam.py
+      keeps jace's dependency surface explicit, prevents accidental upstream
+      sprawl into managym-only modules (such as jace.heuristic, pure eval,
+      belief, and Studio replay), and gives a single retirement seam.
     agent_prompt: >
-      Do not import manabot or managym here. Pass plain PyTorch tensors or
-      NumPy arrays from jace.rl.loop, jace.collect, jace.eval, jace.forks,
-      jace.storage.gameplay, or jace.train. Card catalog lookups belong in
-      src/jace/data/catalog.py.
+      Do not import manabot directly here. For pure engine features, import
+      managym directly instead. For existing upstream RL/checkpoint plumbing,
+      import from jace.manabot_seam.
     tags:
       - python
       - jace

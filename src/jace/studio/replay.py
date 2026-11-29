@@ -21,7 +21,6 @@ from managym.enums import ActionEnum, ActionSpaceEnum
 from jace.studio.board import (
     PovMode,
     format_action_for_event,
-    heuristic_win_estimate,
     non_permanent_card_names,
     seat_aligned_life,
     seat_aligned_obs,
@@ -329,10 +328,10 @@ def _apply_win_scorer(
     win_scorer: WinScorer | None,
 ) -> str:
     if win_scorer is None or not sorted_turns:
-        return "heuristic"
+        return "none"
     probs, src = win_scorer([turn_obs[t] for t in sorted_turns], game)
     if len(probs) != len(sorted_turns):
-        return "heuristic"
+        return "none"
     for turn_num, val in zip(sorted_turns, probs, strict=True):
         turns_map[turn_num]["eval_win"] = float(val)
     return src
@@ -349,13 +348,14 @@ def _row_int(row: dict[str, object], key: str) -> int:
 
 
 def _resolve_turning_step(timeline: list[dict[str, object]], *, game: RecordedGame, fallback: int) -> int:
-    if not timeline:
+    scored = [row for row in timeline if isinstance(row.get("eval_win"), (int, float))]
+    if not scored:
         return fallback
     if game.winner is not None and game.winner != game.hero_seat:
-        best = max(timeline, key=lambda row: _row_float(row, "eval_win"))
+        best = max(scored, key=lambda row: _row_float(row, "eval_win"))
         return _row_int(best, "step")
     if game.winner == game.hero_seat:
-        worst = min(timeline, key=lambda row: _row_float(row, "eval_win"))
+        worst = min(scored, key=lambda row: _row_float(row, "eval_win"))
         return _row_int(worst, "step")
     return fallback
 
@@ -385,7 +385,7 @@ def _turn_snapshot(
         "hero_perms": len(hero_pack[1]),
         "opp_perms": len(opp_pack[1]),
         "stack_len": len(obs.stack_objects),
-        "eval_win": heuristic_win_estimate(obs, hero_seat=hero_seat),
+        "eval_win": None,
     }
     return row, crowd
 

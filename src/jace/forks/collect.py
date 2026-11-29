@@ -21,15 +21,19 @@ from typing import TYPE_CHECKING, Self
 
 import managym
 import torch
-from manabot.backends.torch.arrays import on_device
-from manabot.backends.torch.bot import evaluate_observation
-from manabot.backends.torch.policy import ActorCritic, PolicyInference
-from manabot.env.observation import ObservationSpace
-from manabot.infra.config import ModelConfig, ObservationConfig
 from managym.enums import ActionSpaceEnum
 
 from jace.collect.decks import elemental_decks
 from jace.eval.deals import Deal, build_deals
+from jace.manabot_seam import (
+    ActorCritic,
+    ModelConfig,
+    ObservationConfig,
+    ObservationSpace,
+    PolicyInference,
+    evaluate_observation,
+    on_device,
+)
 from jace.rl.losses import fork_pairwise_loss, policy_log_probs
 
 if TYPE_CHECKING:
@@ -175,10 +179,19 @@ def _batched_probs(
     return [item for item in results if item is not None]
 
 
+def _engine_step_errors() -> tuple[type[BaseException], ...]:
+    panics = tuple(cls for cls in BaseException.__subclasses__() if cls.__name__ == "PanicException")
+    return (*panics, managym.ObservationCapacity, RuntimeError)
+
+
 def _safe_step(env: managym.Env, action: int) -> tuple[managym.Observation | None, bool, bool]:
     try:
         obs, _, terminated, truncated, _ = env.step(action)
-    except (RuntimeError, ValueError, KeyError, IndexError):
+    except _engine_step_errors():
+        return None, True, True
+    except ValueError as exc:
+        if "observation capacity exceeded" not in str(exc).lower():
+            raise
         return None, True, True
     return obs, bool(terminated or truncated or env.is_game_over()), False
 

@@ -6,21 +6,33 @@ games come from the free 17Lands public datasets. The other functions take
 the tables `read_set` returns rather than a set code, so they also work on
 a small table made by hand.
 
-`program_tokens` turns each card's engine program into token ids for
-`CardEncoder`. This package does not import the drafter or the game engine
-directly; `jace.data.catalog` reads the engine's card catalog and vocabulary,
-and an entry point in `jace.pretrain` passes the resulting tensors to a model.
+`program_tokens` turns each card's engine program into padded token ids.
+This package does not import the game engine directly; `jace.data.catalog`
+is the narrow seam that reads the engine's card catalog and vocabulary.
 """
 
 from jace.data.cards import SetCards, card_table
 from jace.data.decks import HumanDecks, load_decks
 from jace.data.drafts import RESULT_FLOOR, HumanDrafts, PoolAtSecondPickError, load_drafts
-from jace.data.programs import ProgramTooLongError, program_tokens
+from jace.data.programs import (
+    FIRST_PROGRAM_TOKEN,
+    MAX_PROGRAM_TOKENS,
+    NO_PROGRAM_TOKEN,
+    PADDING_TOKEN,
+    UNKNOWN_TOKEN,
+    ProgramTooLongError,
+    program_tokens,
+)
 from jace.data.seventeen_lands import SetData, SetNotDownloadedError, read_set
 from jace.data.store import CardColumnsError, StaleCacheError
 
 __all__ = (
+    "FIRST_PROGRAM_TOKEN",
+    "MAX_PROGRAM_TOKENS",
+    "NO_PROGRAM_TOKEN",
+    "PADDING_TOKEN",
     "RESULT_FLOOR",
+    "UNKNOWN_TOKEN",
     "CardColumnsError",
     "HumanDecks",
     "HumanDrafts",

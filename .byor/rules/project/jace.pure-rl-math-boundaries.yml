@@ -1,7 +1,7 @@
 id: jace.pure-rl-math-boundaries
 language: Python
 severity: error
-message: Pure RL modules (src/jace/rl/* except __init__.py and loop.py) must not import jace.rl.loop, Limited domain packages, collect, eval, forks, storage, pretrain, or train.
+message: Pure RL modules (src/jace/rl/* except __init__.py and loop.py) must not import jace.rl.loop, jace.manabot_seam, cards, data, collect, eval, forks, storage, or train.
 files:
   - src/jace/rl/**/*.py
 ignores:
@@ -12,16 +12,16 @@ rule:
     - kind: import_from_statement
       has:
         field: module_name
-        regex: ^jace\.(cards|data|draft|decks|collect|eval|forks|storage|pretrain|train|rl\.loop)(\.|$)
+        regex: ^jace\.(cards|data|collect|eval|forks|manabot_seam|storage|train|rl\.loop)(\.|$)
     - kind: import_statement
       has:
         any:
           - kind: dotted_name
-            regex: ^jace\.(cards|data|draft|decks|collect|eval|forks|storage|pretrain|train|rl\.loop)(\.|$)
+            regex: ^jace\.(cards|data|collect|eval|forks|manabot_seam|storage|train|rl\.loop)(\.|$)
           - kind: aliased_import
             has:
               kind: dotted_name
-              regex: ^jace\.(cards|data|draft|decks|collect|eval|forks|storage|pretrain|train|rl\.loop)(\.|$)
+              regex: ^jace\.(cards|data|collect|eval|forks|manabot_seam|storage|train|rl\.loop)(\.|$)
 metadata:
   byor:
     rationale: >

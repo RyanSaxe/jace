@@ -17,18 +17,6 @@ from typing import TYPE_CHECKING, Literal, Self
 
 import numpy as np
 import torch
-from manabot.backends.torch.collection import CollectionSession
-from manabot.env.match import Match, Reward
-from manabot.infra.config import MatchConfig, RewardConfig
-from manabot.training.rollout.collection import (
-    Collector,
-    RolloutBatch,
-    close_collector,
-    collect,
-    collect_pair,
-    open_collector,
-)
-from manabot.training.state.game_errors import GameAttempt, GameErrorPolicy, GameErrorState, settle
 
 from jace.collect.decks import (
     HumanDeckCatalog,
@@ -37,6 +25,23 @@ from jace.collect.decks import (
     needs_curriculum_refresh,
     top_card_pool,
 )
+from jace.manabot_seam import (
+    CollectionSession,
+    Collector,
+    GameAttempt,
+    GameErrorPolicy,
+    GameErrorState,
+    Match,
+    MatchConfig,
+    Reward,
+    RewardConfig,
+    RolloutBatch,
+    close_collector,
+    collect,
+    collect_pair,
+    open_collector,
+    settle,
+)
 from jace.rl.pool import PrecisionKind, SnapshotEntry, load_snapshot
 
 if TYPE_CHECKING:
@@ -44,9 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
-    from manabot.training.decks import UniformDecks
+    from jace.manabot_seam import ActorCritic, ObservationSpace, UniformDecks
 
 __all__ = (
     "LocalCollectorConfig",

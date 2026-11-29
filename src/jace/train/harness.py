@@ -17,7 +17,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from jace.eval import AdaptiveEvalConfig, AdaptiveEvalResult, play_adaptive_parallel
+from jace.eval import (
+    AdaptiveEvalConfig,
+    AdaptiveEvalResult,
+    parse_opponent_specs,
+    play_adaptive_parallel,
+    resolve_player_spec,
+)
 from jace.forks.collect import ForkConfig
 from jace.modules import default_device_name
 from jace.train.ten_decks import LabConfig, run_ten_deck_lab
@@ -42,7 +48,7 @@ class HarnessVerdict:
     decision: Literal["PROMOTE", "KILL", "INCONCLUSIVE"]
     reason: str
     h2h: AdaptiveEvalResult
-    vs_heuristic: AdaptiveEvalResult | None
+    vs_opponents: dict[str, AdaptiveEvalResult]
     missed_land_delta: float | None
 
 
@@ -72,16 +78,19 @@ def evaluate_checkpoints(
     *,
     num_workers: int = 8,
     seed: int = 20_000,
-    eval_heuristic: bool = True,
+    eval_opponents: Sequence[str] = ("heuristic",),
+    runs_dir: Path | None = None,
     missed_land_delta: float | None = None,
     config: AdaptiveEvalConfig = _DEFAULT_EVAL_CONFIG,
 ) -> HarnessVerdict:
     """Judge `candidate` against `baseline` with adaptive parallel mirrored games.
 
     Runs staged mirrored head-to-head evaluation (`config.stages`, default 200 -> 400 ->
-    1,000 games) across `num_workers` CPU processes, optionally scores `candidate`
-    against `managym.Heuristic` on 200 mirrored games, and returns a `HarnessVerdict`.
+    1,000 games) across `num_workers` CPU processes, scores `candidate` against each
+    configured opponent in `eval_opponents` via `jace.eval.players` on the first stage
+    deal count, and returns a `HarnessVerdict`.
     """
+    resolved_opponents = [(opp, resolve_player_spec(opp, runs_dir=runs_dir)) for opp in eval_opponents]
     h2h = play_adaptive_parallel(
         candidate,
         baseline,
@@ -90,24 +99,23 @@ def evaluate_checkpoints(
         deterministic=True,
         config=config,
     )
-    vs_heur = (
-        play_adaptive_parallel(
+    vs_opponents: dict[str, AdaptiveEvalResult] = {}
+    stage_cfg = AdaptiveEvalConfig(stages=(config.stages[0],))
+    for idx, (opp_name, opp_spec) in enumerate(resolved_opponents):
+        vs_opponents[opp_name] = play_adaptive_parallel(
             candidate,
-            "heuristic",
-            seed=seed + 50_000,
+            opp_spec,
+            seed=seed + 50_000 + idx * 10_000,
             num_workers=num_workers,
             deterministic=True,
-            config=AdaptiveEvalConfig(stages=(config.stages[0],)),
+            config=stage_cfg,
         )
-        if eval_heuristic
-        else None
-    )
     decision, reason = decide_promotion(h2h, missed_land_delta=missed_land_delta)
     return HarnessVerdict(
         decision=decision,
         reason=reason,
         h2h=h2h,
-        vs_heuristic=vs_heur,
+        vs_opponents=vs_opponents,
         missed_land_delta=missed_land_delta,
     )
 
@@ -153,7 +161,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fork-kinds", default="declare_attacker", help="Comma-separated decision kinds, or 'all'.")
     parser.add_argument("--fork-weight", type=float, default=0.25)
     parser.add_argument("--fork-anchor-kl", type=float, default=0.2)
-    parser.add_argument("--skip-heuristic", action="store_true")
+    parser.add_argument(
+        "--eval-opponents",
+        default="heuristic",
+        help="Comma-separated player specs to benchmark against (or 'none' to skip).",
+    )
     parser.add_argument("--seed", type=int, default=1)
     return parser
 
@@ -237,7 +249,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         baseline,
         num_workers=ns.eval_workers,
         seed=20_000 + ns.seed,
-        eval_heuristic=not ns.skip_heuristic,
+        eval_opponents=parse_opponent_specs(ns.eval_opponents),
+        runs_dir=ns.runs_dir,
         missed_land_delta=land_delta,
         config=eval_cfg,
     )

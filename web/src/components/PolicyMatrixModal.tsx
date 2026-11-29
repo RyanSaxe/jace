@@ -11,6 +11,7 @@ import type { HoverCardInfo } from "@/components/TabletopParts";
 import { Button } from "@/components/ui/Primitives";
 import { useAbortOnUnmount, useCardMeta, useResetOnKey } from "@/hooks/useStudioData";
 import { cardImageUrl, postPlayoutBatch } from "@/lib/api";
+import { formatWdlCell } from "@/lib/wdlFormat";
 import type {
   ActionPlayoutResult,
   BoardState,
@@ -518,16 +519,14 @@ function PolicyMatrixTable(props: {
                 Hero Win% Estimate
               </td>
               {props.columns.map((col) => {
-                const winPct = Math.round(col.wdl.win * 100);
-                const drawPct = Math.round(col.wdl.draw * 100);
-                const lossPct = Math.max(0, 100 - winPct - drawPct);
+                const cell = formatWdlCell(col.wdl);
                 return (
                   <td
                     key={`wdl-${col.ref}`}
-                    title={`Win ${winPct}% · Draw ${drawPct}% · Loss ${lossPct}%`}
+                    title={cell.title}
                     className="px-2.5 py-2 tabular text-[11.5px] font-bold text-[var(--text)]"
                   >
-                    {winPct}%
+                    {cell.text}
                   </td>
                 );
               })}

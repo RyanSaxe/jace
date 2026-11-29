@@ -117,7 +117,7 @@ export interface TimelinePoint {
   hero_perms: number;
   opp_perms: number;
   stack_len: number;
-  eval_win: number;
+  eval_win: number | null;
 }
 
 export interface GameOverview {
@@ -252,7 +252,7 @@ export interface WdlEstimate {
 export interface CheckpointEval {
   checkpoint: string;
   probs: number[];
-  wdl: WdlEstimate;
+  wdl: WdlEstimate | null;
 }
 
 export interface EvaluationPair {
@@ -312,7 +312,7 @@ export interface PolicyMatrixColumn {
   ref: string;
   label: string;
   probs: number[];
-  wdl: WdlEstimate;
+  wdl: WdlEstimate | null;
   top_action_index: number | null;
   warning?: string | null;
 }
@@ -367,9 +367,9 @@ export interface ComparePositionRow {
   top_prob_a: number;
   top_action_b: string;
   top_prob_b: number;
-  win_a: number;
-  win_b: number;
-  win_delta: number;
+  win_a: number | null;
+  win_b: number | null;
+  win_delta: number | null;
   hero_life: number;
   opp_life: number;
   key_cards: string[];
@@ -386,7 +386,7 @@ export interface CompareResponse {
   change_rate: number;
   mean_tv: number;
   mean_kl: number;
-  mean_win_delta: number;
+  mean_win_delta: number | null;
   device: string;
   warnings: string[];
   by_decision_kind: CompareDecisionKindStat[];

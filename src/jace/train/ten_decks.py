@@ -18,10 +18,6 @@ from pathlib import Path
 from typing import Literal
 
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
-from manabot.backends.torch.policy import ActorCritic
-from manabot.env.observation import ObservationSpace
-from manabot.training.decks import UniformDecks
 
 from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks
@@ -35,6 +31,7 @@ from jace.eval import (
     run_forensics,
 )
 from jace.forks.collect import ForkCollectorPool, ForkConfig
+from jace.manabot_seam import ActorCritic, ObservationSpace, UniformDecks, load_checkpoint
 from jace.modules import default_device_name
 from jace.rl import (
     CollectFn,

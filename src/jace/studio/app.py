@@ -394,13 +394,15 @@ def _register_replay_routes(app: FastAPI, *, replays: ReplayService, inference: 
             chosen_action=chosen,
             recent_events=recent_events,
         )
-        evaluation = inference.evaluate_pair(
-            obs,
-            run_id=params.run_id,
-            hero_seat=game.hero_seat,
-            ckpt_a=params.ckpt_a,
-            ckpt_b=params.ckpt_b,
-            hide_actions=bool(board["actions_hidden"]),
+        evaluation = _call_eval(
+            lambda: inference.evaluate_pair(
+                obs,
+                run_id=params.run_id,
+                hero_seat=game.hero_seat,
+                ckpt_a=params.ckpt_a,
+                ckpt_b=params.ckpt_b,
+                hide_actions=bool(board["actions_hidden"]),
+            )
         )
         return {
             "board": board,
@@ -487,21 +489,25 @@ def _register_fork_and_analysis_routes(
             recent_events=ctx.recent_events,
         )
         base_hide = req.pov == "hero" and int(ctx.base_obs.agent.player_index) != ctx.game.hero_seat
-        base_eval = inference.evaluate_pair(
-            ctx.base_obs,
-            run_id=req.run_id,
-            hero_seat=ctx.game.hero_seat,
-            ckpt_a=req.ckpt_a,
-            ckpt_b=req.ckpt_b,
-            hide_actions=base_hide,
+        base_eval = _call_eval(
+            lambda: inference.evaluate_pair(
+                ctx.base_obs,
+                run_id=req.run_id,
+                hero_seat=ctx.game.hero_seat,
+                ckpt_a=req.ckpt_a,
+                ckpt_b=req.ckpt_b,
+                hide_actions=base_hide,
+            )
         )
-        fork_eval = inference.evaluate_pair(
-            ctx.forked_obs,
-            run_id=req.run_id,
-            hero_seat=ctx.game.hero_seat,
-            ckpt_a=req.ckpt_a,
-            ckpt_b=req.ckpt_b,
-            hide_actions=bool(board["actions_hidden"]),
+        fork_eval = _call_eval(
+            lambda: inference.evaluate_pair(
+                ctx.forked_obs,
+                run_id=req.run_id,
+                hero_seat=ctx.game.hero_seat,
+                ckpt_a=req.ckpt_a,
+                ckpt_b=req.ckpt_b,
+                hide_actions=bool(board["actions_hidden"]),
+            )
         )
         return {
             "board": board,
@@ -525,12 +531,14 @@ def _register_fork_and_analysis_routes(
             branch_actions=req.branch_actions,
         )
         hide_actions = req.pov == "hero" and int(ctx.forked_obs.agent.player_index) != ctx.game.hero_seat
-        return inference.evaluate_matrix(
-            ctx.forked_obs,
-            run_id=req.run_id,
-            hero_seat=ctx.game.hero_seat,
-            models=req.models,
-            hide_actions=hide_actions,
+        return _call_eval(
+            lambda: inference.evaluate_matrix(
+                ctx.forked_obs,
+                run_id=req.run_id,
+                hero_seat=ctx.game.hero_seat,
+                models=req.models,
+                hide_actions=hide_actions,
+            )
         )
 
     @app.post("/api/playout", summary="Run batched counterfactual playouts per legal action")
@@ -545,32 +553,36 @@ def _register_fork_and_analysis_routes(
             branch_actions=req.branch_actions,
         )
         hide_actions = req.pov == "hero" and int(ctx.forked_obs.agent.player_index) != ctx.game.hero_seat
-        return run_action_playouts(
-            inference,
-            ctx.env,
-            obs=ctx.forked_obs,
-            run_id=req.run_id,
-            hero_seat=ctx.game.hero_seat,
-            model_ref=req.model_ref,
-            deals=req.deals,
-            batch_offset=req.batch_offset,
-            action_indices=req.action_indices,
-            seed=req.seed,
-            hide_actions=hide_actions,
+        return _call_eval(
+            lambda: run_action_playouts(
+                inference,
+                ctx.env,
+                obs=ctx.forked_obs,
+                run_id=req.run_id,
+                hero_seat=ctx.game.hero_seat,
+                model_ref=req.model_ref,
+                deals=req.deals,
+                batch_offset=req.batch_offset,
+                action_indices=req.action_indices,
+                seed=req.seed,
+                hide_actions=hide_actions,
+            )
         )
 
     @app.post("/api/compare", summary="Compare two checkpoints across sampled playable decision states")
     def compare_models(req: CompareRequest) -> dict[str, object]:
-        return compare_checkpoints(
-            inference,
-            runs_dir=runs_dir,
-            index=index,
-            ckpt_a=req.ckpt_a,
-            ckpt_b=req.ckpt_b,
-            sample_count=req.sample_count,
-            run_id=req.run_id,
-            decision_kind=req.decision_kind,
-            seed=req.seed,
+        return _call_eval(
+            lambda: compare_checkpoints(
+                inference,
+                runs_dir=runs_dir,
+                index=index,
+                ckpt_a=req.ckpt_a,
+                ckpt_b=req.ckpt_b,
+                sample_count=req.sample_count,
+                run_id=req.run_id,
+                decision_kind=req.decision_kind,
+                seed=req.seed,
+            )
         )
 
 
@@ -640,11 +652,16 @@ def _run_watchlist_promotion(
     return {"admitted": True, "puzzle": result.puzzle}
 
 
-def _call_benchmark[T](fn: Callable[[], T]) -> T:
+def _call_eval[T](fn: Callable[[], T]) -> T:
     try:
         return fn()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+_call_benchmark = _call_eval
 
 
 def _register_benchmark_routes(

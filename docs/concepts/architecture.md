@@ -95,22 +95,13 @@ variance. `jace.eval` separates real policy gains from deal noise:
 See [Evaluation](evaluation.md) and [Run records](../reference/run-records.md)
 for the exact protocols and file layouts.
 
-### 4. Limited extension (Phase B)
+### 4. Limited extension (Phase B roadmap)
 
-Limited extends the system into an end-to-end draft, build, and play loop using
-the same card representation and gameplay engine:
-
-- **Drafter (`jace.draft`).** `DrafterModel` runs a causal transformer over a
-  seat's pick sequence across batched 8-seat booster pods, turning packs into a
-  42-card pool.
-- **Deck builder and scorer (`jace.decks`).** `DeckBuilder` samples legal
-  40-card decks through a 3-stage masked set transformer that enforces
-  `BuildRules` at every step, and `DeckScore` ranks candidate builds by
-  predicted win probability before handing decks to the gameplay policy.
-
-In Phase B, self-play win rates and updated weights flow back from gameplay into
-the drafter and deck models so all three stages improve together. See
-[Limited models](limited-models.md) for model internals.
+Limited extends the system into an end-to-end draft, build, and play loop on top
+of the same packed-GRU program-token encoder pattern (with separate per-task
+projection heads) and gameplay engine. Legacy v1 draft, deck, and pretrain
+packages were removed so Phase B starts cleanly on the v2 architecture. See
+[Limited models](limited-models.md).
 
 ## Architectural boundaries and why they exist
 
@@ -124,28 +115,26 @@ a row). Four seams do most of the structural work:
 
 - **Pure-tensor RL math stays engine-free (`jace.rl`).** Every module in
   `jace.rl` except `loop.py` uses only PyTorch and NumPy and cannot import
-  `managym`, `manabot`, `jace.collect`, or Limited packages. Separating the math
-  from the simulator lets credit assignment, advantage filtering, KL losses,
-  schedules, and snapshot pools run in fast, deterministic unit tests on
-  synthetic tensors, and keeps the RL algorithms reusable across formats.
-- **The `managym` and `manabot` boundary is explicit.** Only designated seam
-  modules (`data.catalog`, `rl.loop`, `collect`, `eval`, `forks`,
-  `storage.gameplay`, `train`) may import the Rust engine or upstream runtime,
-  and no module may import upstream training loops or learner recipes. Upstream
-  API churn stays contained to thin adapters while jace retains full ownership
-  of its training algorithms.
-- **Format-agnostic layers never depend on Limited or higher orchestration.**
-  Leaf packages (`modules`, `cards`, `data`, `storage.pretrain`) cannot import
-  higher layers; `jace.collect` cannot import `eval`, `forks`, `pretrain`, or
-  `train`; and only top-level entry points (`jace.pretrain`, `jace.train`) may
-  import `jace.draft`. Constructed or deck-only gameplay therefore carries zero
-  dependency on drafting code, and CLI entry points cannot turn into hidden
-  library dependencies.
+  `managym`, `manabot`, `jace.manabot_seam`, `jace.collect`, or data packages.
+  Separating the math from the simulator lets credit assignment, advantage
+  filtering, KL losses, schedules, and snapshot pools run in fast, deterministic
+  unit tests on synthetic tensors, and keeps the RL algorithms reusable across
+  formats.
+- **Separate `managym` and `manabot` import boundaries.** Only
+  `src/jace/manabot_seam.py` may import upstream `manabot` (enforced by
+  `jace.manabot-import-boundaries.yml`), and no module may import upstream
+  training loops or learner recipes. Direct `managym` imports are restricted to
+  designated engine-facing layers (`data.catalog`, `rl.loop`, `collect`, `eval`,
+  `forks`, `heuristic`, `storage.gameplay`, `studio`, `train`), keeping non-RL
+  code cleanly decoupled from `manabot`.
+- **Leaf packages never depend on higher orchestration.** Leaf packages
+  (`modules`, `cards`, `data`, `storage.pretrain`) cannot import higher layers
+  or `manabot_seam`; `jace.collect` cannot import `eval`, `forks`, or `train`;
+  and nothing outside `jace.train` may import `jace.train`.
 - **State machines and storage have single owners.** Each stateful component
-  (draft pod progression, pretraining run locking, historical snapshot ring, and
-  spawned worker pool) is owned by one module, and disk artifacts are written
-  atomically with hash verification so evaluation and resume never read
-  half-written state.
+  (run locking, historical snapshot ring, and spawned worker pool) is owned by
+  one module, and disk artifacts are written atomically with hash verification
+  so evaluation and resume never read half-written state.
 
 For the package directory table, CLI entry points, and state-machine ownership
 map, see [Contributing](../contributing/README.md).
