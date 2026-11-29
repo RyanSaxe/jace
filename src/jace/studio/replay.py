@@ -537,6 +537,38 @@ class ReplayService:
             "timeline": timeline,
         }
 
+    def _advance_to_target(
+        self,
+        env: managym.Env,
+        obs: managym.Observation,
+        *,
+        game: RecordedGame,
+        target: int,
+        step_errors: tuple[type[BaseException], ...],
+        on_obs: Callable[[managym.Observation], None] | None,
+    ) -> tuple[managym.Observation, int, str | None, list[dict[str, object]], int | None, bool]:
+        events: list[dict[str, object]] = []
+        last_priority_step: int | None = None
+        priority_code = int(ActionSpaceEnum.PRIORITY)
+        emit: Callable[[managym.Observation], None] = on_obs if on_obs is not None else (lambda _obs: None)
+        for idx in range(target):
+            emit(obs)
+            if int(obs.action_space.action_space_type) == priority_code:
+                last_priority_step = idx
+            _append_recent_event(
+                events, _event_for_step(obs, step_idx=idx, action_idx=game.actions[idx], hero_seat=game.hero_seat)
+            )
+            try:
+                obs, _, done, truncated, _ = env.step(game.actions[idx])
+            except step_errors as exc:
+                warn = f"Replay stopped at step {idx} (older engine version): {exc}"
+                return obs, idx, warn, events, last_priority_step, True
+            if done or truncated:
+                emit(obs)
+                return obs, idx, None, events, last_priority_step, True
+        emit(obs)
+        return obs, target, None, events, last_priority_step, False
+
     def replay_to_step(
         self,
         *,
@@ -544,6 +576,7 @@ class ReplayService:
         iteration: int,
         game_idx: int,
         step: int,
+        on_obs: Callable[[managym.Observation], None] | None = None,
     ) -> tuple[
         RecordedGame,
         managym.Env,
@@ -562,21 +595,11 @@ class ReplayService:
             msg = f"Replay reset failed for {run_id} iter {iteration} game {game_idx}: {exc}"
             raise ValueError(msg) from exc
         target = max(0, min(step, max(0, len(game.actions) - 1)))
-        events: list[dict[str, object]] = []
-        last_priority_step: int | None = None
-        priority_code = int(ActionSpaceEnum.PRIORITY)
-        for idx in range(target):
-            if int(obs.action_space.action_space_type) == priority_code:
-                last_priority_step = idx
-            ev = _event_for_step(obs, step_idx=idx, action_idx=game.actions[idx], hero_seat=game.hero_seat)
-            _append_recent_event(events, ev)
-            try:
-                obs, _, done, truncated, _ = env.step(game.actions[idx])
-            except step_errors as exc:
-                warn = f"Replay stopped at step {idx} (older engine version): {exc}"
-                return game, env, obs, idx, None, warn, events, last_priority_step
-            if done or truncated:
-                return game, env, obs, idx, None, None, events, last_priority_step
+        obs, landed, warn, events, last_priority_step, stopped = self._advance_to_target(
+            env, obs, game=game, target=target, step_errors=step_errors, on_obs=on_obs
+        )
+        if stopped:
+            return game, env, obs, landed, None, warn, events, last_priority_step
         nearest_priority = _resolve_nearest_priority(
             env, obs, game=game, target=target, last_priority_step=last_priority_step, step_errors=step_errors
         )

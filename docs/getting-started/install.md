@@ -13,8 +13,8 @@
 ```sh
 git clone https://github.com/RyanSaxe/jace.git
 cd jace
-uv sync           # compiles managym[academy] (a few minutes first time)
-uv run pytest -q  # runs offline, no external data needed
+uv sync --extra studio              # compiles managym[academy] (a few minutes first time)
+uv run --extra studio pytest -q     # runs offline, no external data needed
 ```
 
 ## 10-deck smoke run
@@ -23,6 +23,7 @@ Train on the 10 built-in `elemental-world-v2` decks:
 
 ```sh
 uv run python -m jace.train.ten_decks \
+  --runs-dir ../jace-runs \
   --run-id smoke \
   --updates 2 \
   --num-envs 8 \
@@ -33,7 +34,7 @@ uv run python -m jace.train.ten_decks \
   --learn-device cpu
 ```
 
-Writes to `../jace-runs/v2-ten-deck-lab/smoke/` (`--runs-dir` overrides).
+Outputs write under `<runs-dir>/<experiment>/smoke/`.
 
 ## 17Lands data
 

@@ -54,3 +54,21 @@ compare two checkpoints on identical observations:
 | `argmax_flip_rate` | Share of probes where the top action changed |
 | `mean_abs_value_delta` | Mean absolute shift in predicted win probability |
 | `top_shifts` | Largest policy shifts with readable action labels |
+
+## Bradley-Terry Arena, search sweeps, and puzzles
+
+- **Bradley-Terry Arena (`jace.eval.arena`, `jace.eval.players`).** Records
+  mirrored head-to-head matches across built-in players, checkpoints, and
+  ensembles into a per-format ledger, then fits anchored Bradley-Terry Elo
+  ratings with bootstrap 95% confidence intervals and decision latency.
+- **Closed-decklist search Arena (`jace.forks.arena`).** Evaluates
+  `SearchPlayer` configurations (world budget, rollout horizon, history-aware
+  `BeliefNet` vs. prior-only, confidence gating, and MMD `prior_alpha`) on the
+  same mirrored deal protocol and writes results into the Arena ledger.
+- **Tactical puzzles (`jace.eval.puzzles`).** Curates verified single-step
+  positions with margin-validated playout ground truth to measure tactical
+  accuracy and regret across checkpoints.
+- **Jace Studio (`jace.studio`, `web/`).** Provides an interactive Tabletop for
+  replaying games, inspecting history-conditioned opponent beliefs, editing
+  counterfactual belief pins/exclusions, running 98%-gated local search, and
+  browsing Arena leaderboards and puzzles.
