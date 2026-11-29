@@ -157,10 +157,18 @@ def test_custom_registered_player_works_across_eval_arena_and_studio(tmp_path: P
 
 
 def test_train_cli_eval_opponents_and_harness_fail_fast(tmp_path: Path) -> None:
-    cfg = parse_full_data_args(["--run-id", "smoke", "--eval-opponents", "heuristic,random"])
+    base_args = [
+        "--run-id",
+        "smoke",
+        "--runs-dir",
+        str(tmp_path / "runs"),
+        "--decks-path",
+        str(tmp_path / "decks.parquet"),
+    ]
+    cfg = parse_full_data_args([*base_args, "--eval-opponents", "heuristic,random"])
     assert cfg.eval_opponents == ("heuristic", "random")
 
-    cfg_none = parse_full_data_args(["--run-id", "smoke", "--eval-opponents", "none"])
+    cfg_none = parse_full_data_args([*base_args, "--eval-opponents", "none"])
     assert cfg_none.eval_opponents == ()
 
     fake_ckpt = tmp_path / "missing.safetensors"

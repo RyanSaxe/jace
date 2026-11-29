@@ -46,7 +46,6 @@ __all__ = (
     "main",
 )
 
-_DEFAULT_RUNS_DIR = Path.home() / "Projects" / "MTG" / "jace-runs"
 _DEFAULT_WEB_DIST = Path(__file__).resolve().parents[3] / "web" / "dist"
 _TWO_PLAYERS = 2
 
@@ -747,7 +746,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--runs-dir",
         type=Path,
-        default=_DEFAULT_RUNS_DIR,
+        required=True,
         help="Root directory containing Jace training run folders (must exist).",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address for the HTTP server.")
