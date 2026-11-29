@@ -28,7 +28,7 @@ from jace.belief import (
 )
 from jace.collect.decks import HumanDeckCatalog, load_human_deck_catalog
 from jace.eval.deals import Deal, PlayerFn, PolicyPlayer, build_human_deals, heuristic_player
-from jace.forks.batch import _engine_error_types
+from jace.forks.batch import engine_error_types
 from jace.forks.search import extract_public_belief_inputs
 from jace.manabot_seam import load_checkpoint
 
@@ -124,7 +124,7 @@ def _collect_game_rows(
         winner = env.winner_index() if term else None
         score_a = 0.5 if winner is None else (1.0 if int(winner) == 0 else 0.0)
         outcome_pair = (deck_vecs[0], deck_vecs[1], score_a)
-    except _engine_error_types() as exc:
+    except engine_error_types() as exc:
         _LOGGER.warning("belief collector aborted deal seed=%d (%s): %s", deal.seed, type(exc).__name__, exc)
     return rows, outcome_pair
 

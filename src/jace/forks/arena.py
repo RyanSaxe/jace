@@ -36,7 +36,7 @@ from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.arena import ArenaMatchRecord, SearchConfigSummary, run_arena_match
 from jace.eval.parallel import PairedDealResult
 from jace.eval.players import PlayerHandle, PlayerSpec, open_player
-from jace.forks.batch import _engine_error_types
+from jace.forks.batch import engine_error_types
 from jace.forks.search import (
     SearchConfig,
     SearchResult,
@@ -258,7 +258,7 @@ def _play_leg(
             obs, _, term, trunc, _ = env.step(act)
             decisions, turns = decisions + 1, max(turns, int(obs.turn.turn_number))
         winner = env.winner_index() if term else None
-    except _engine_error_types() as exc:
+    except engine_error_types() as exc:
         _LOGGER.warning("search eval leg seed=%d aborted (%s): %s", deal.seed, type(exc).__name__, exc)
     return (int(winner) if winner is not None else None), decisions, turns
 
