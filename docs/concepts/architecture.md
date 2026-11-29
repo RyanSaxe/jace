@@ -28,17 +28,15 @@ connected layers.
 ### 1. Representation layer
 
 `managym` compiles every deck-eligible card into a token sequence describing its
-rules program (`jace.data.catalog`, `program_tokens`). In `jace.cards`,
-`CardEncoder` maps those token sequences to dense card vectors and can freeze
-them into a parameter-free `CardTable`. Downstream models depend only on the
-`CardVectors` protocol, so the encoder can be trained during draft pretraining
-and then shared as a frozen lookup table without leaking gradients or adding
-card-ID lookup tables.
+rules program (`jace.data.catalog`, `program_tokens`). During gameplay training,
+`ActorCritic` encodes the active catalog once per epoch through a packed-GRU
+program encoder instead of re-encoding cards at every decision step, keeping
+observation cost bounded as curricula expand across hundreds of cards.
 
-During gameplay training, `ActorCritic` runs its semantic card program encoder
-once per epoch over the active catalog instead of re-encoding cards at every
-decision step. That keeps observation cost bounded even as curricula expand
-across hundreds of cards.
+`jace.cards` stays a zero-engine leaf for card identities, pools, decks, and
+rarities. Pure-tensor belief and matchup models (`jace.belief.embeddings`) read
+fixed `CardTable` buffers through the `CardVectors` protocol and
+permutation-invariant `CardSetEncoder` layers with zero per-card ID parameters.
 
 ### 2. Format-agnostic gameplay self-play core
 
@@ -47,9 +45,9 @@ deck source works, from the 10-deck lab to cached 17Lands decks or constructed
 decks.
 
 - **Policy and critic (`jace.collect.agent`).** A closed-decklist `ActorCritic`
-  reads v11 observations (cards, permanents, stack, and optional decision
-  memory), scores legal moves through a FiLM-conditioned action head, and
-  estimates outcomes with a 3-class Win/Draw/Loss (WDL) critic.
+  reads hidden-information board observations (cards, permanents, stack, and
+  optional decision memory), scores legal moves through a FiLM-conditioned
+  action head, and estimates outcomes with a 3-class Win/Draw/Loss (WDL) critic.
 - **Parallel collection (`jace.collect`).** Persistent CPU worker processes
   (`MultiProcessCollector`) or local collectors (`LocalShardedCollector`) play
   complete games under a frozen behavior snapshot, isolate per-game engine
@@ -71,36 +69,64 @@ decks.
 See [Gameplay RL](gameplay-rl.md) for the loss equations, schedules, and
 curriculum details.
 
-### 3. Scientific evaluation and provenance
+### 3. Closed-decklist belief, Turn-0 equity, and local search
+
+Real Magic games hide the opponent's hand, library, and decklist. jace splits
+hidden-information inference from engine search across two layers:
+
+- **Pure-tensor belief and `V_0` (`jace.belief`).** `FormatPrior` and
+  `BayesianDeckPoolPrior` compute a legal deck-copy prior strictly from training
+  decks. `BeliefNet` refines that prior from public board signals and a
+  multi-turn `BeliefHistoryBuffer` (public events and earlier beliefs with
+  sinusoidal recency encoding). `project_belief_overrides` projects interactive
+  pin/exclude/multiplier edits onto the legal deck/hand simplex, and
+  `MatchupPredictor` (`V_0`) predicts pre-game win equity for Turn-0 mulligan
+  comparison. During self-play, `--belief-stream` (`jace.train.belief_stream`)
+  replays recorded games incrementally to train `BeliefNet` and `V_0` decoupled
+  from policy gradients (`--belief-aux-weight 0.0`).
+- **Confidence-gated local search (`jace.forks.search`, `jace.forks.arena`).**
+  `SearchPlayer` maintains a per-game `BeliefHistoryBuffer`, auto-pins publicly
+  revealed opponent hand cards, samples legal opponent worlds, and runs
+  horizon-bounded playouts under the policy. Setting `confidence_skip_prob=0.98`
+  skips rollouts on near-certain moves (cutting median latency while preserving
+  strength), and optional `prior_alpha` adds MMD KL regularization toward the
+  policy prior.
+
+### 4. Scientific evaluation, Studio, and provenance
 
 Opening hands, mana screw, and play/draw order introduce large single-game
-variance. `jace.eval` separates real policy gains from deal noise:
+variance. `jace.eval` and `jace.studio` separate real policy gains from deal
+noise:
 
-- **Mirrored paired deals (`jace.eval.deals`, `jace.eval.parallel`).** Every
-  evaluation deal plays two legs with identical decklists and library shuffles
-  but swapped seats, on decks drawn strictly from the held-out CRC-32 split.
-- **Adaptive judging and diagnostics (`jace.train.harness`,
-  `jace.eval.forensics`, `jace.eval.diffs`).** Sequential stages
-  (`100 -> 200 -> 500` deals) stop early when confidence intervals separate
-  clearly, while behavioral forensics against `managym.Heuristic` and
-  deterministic probe-state diffs catch tactical regressions that raw win rate
-  can hide.
+- **Unified players and mirrored deals (`jace.eval.players`, `jace.eval.deals`,
+  `jace.eval.parallel`).** Every built-in bot, checkpoint, or ensemble resolves
+  through one player registry and plays two mirrored legs per deal (identical
+  decklists and shuffles, swapped seats) on held-out CRC-32 decks.
+- **Adaptive judging, Arena, and puzzles (`jace.train.harness`,
+  `jace.eval.arena`, `jace.eval.puzzles`, `jace.eval.forensics`,
+  `jace.eval.diffs`).** Sequential stages (`100 -> 200 -> 500` deals) stop early
+  on clear separations, Bradley-Terry Arena tracks Elo across checkpoints and
+  search budgets, tactical puzzles test exact spots, and forensics plus probe
+  diffs catch behavioral drift.
+- **Jace Studio (`jace.studio`, `web/`).** A local FastAPI + DuckDB + React
+  workbench indexes runs and replays, serves Tabletop game inspection with
+  history-aware `BeliefNet` inference, an interactive Belief Editor drawer,
+  98%-gated local search by default, Turn-0 `V_0` keep/mulligan strips, and
+  Arena/Puzzle benchmark dashboards.
 - **Plain-file run storage (`jace.storage`).** Gameplay runs write
   Academy-compatible `.safetensors` checkpoints, `.policy.json` specs, replays,
   and atomically renamed `resume-state.pt` bundles so preempted local or Colab
-  runs resume cleanly at `iteration + 1`. Pretraining runs acquire an OS
-  `flock`, track explicit lifecycle transitions, and verify SHA-256 digests on
-  every checkpoint before loading.
+  runs resume cleanly at `iteration + 1`.
 
 See [Evaluation](evaluation.md) and [Run records](../reference/run-records.md)
 for the exact protocols and file layouts.
 
-### 4. Limited extension (Phase B roadmap)
+### 5. Limited extension (Phase B)
 
-Limited extends the system into an end-to-end draft, build, and play loop on top
-of the same packed-GRU program-token encoder pattern (with separate per-task
-projection heads) and gameplay engine. Legacy v1 draft, deck, and pretrain
-packages were removed so Phase B starts cleanly on the v2 architecture. See
+Phase B has not started yet. It will extend jace into an end-to-end draft,
+deck-building, and play loop on the same packed-GRU program-token representation
+(with separate per-task projection heads) and gameplay engine, so self-play win
+rates feed back into drafting and deck building. See
 [Limited models](limited-models.md).
 
 ## Architectural boundaries and why they exist
@@ -113,20 +139,18 @@ packages were removed so Phase B starts cleanly on the v2 architecture. See
 jace organizes its packages into a strict downward DAG (and right-to-left within
 a row). Four seams do most of the structural work:
 
-- **Pure-tensor RL math stays engine-free (`jace.rl`).** Every module in
-  `jace.rl` except `loop.py` uses only PyTorch and NumPy and cannot import
-  `managym`, `manabot`, `jace.manabot_seam`, `jace.collect`, or data packages.
-  Separating the math from the simulator lets credit assignment, advantage
-  filtering, KL losses, schedules, and snapshot pools run in fast, deterministic
-  unit tests on synthetic tensors, and keeps the RL algorithms reusable across
-  formats.
+- **Pure-tensor RL and belief math stay engine-free (`jace.rl`,
+  `jace.belief`).** Every module in `jace.belief`, and every module in `jace.rl`
+  except `loop.py`, uses only PyTorch and NumPy with zero `managym`, `manabot`,
+  or `jace.collect` imports. Separating math from the simulator keeps credit
+  assignment, losses, belief inference, and override projection fast to test on
+  synthetic tensors and reusable across formats.
 - **Separate `managym` and `manabot` import boundaries.** Only
-  `src/jace/manabot_seam.py` may import upstream `manabot` (enforced by
-  `jace.manabot-import-boundaries.yml`), and no module may import upstream
-  training loops or learner recipes. Direct `managym` imports are restricted to
-  designated engine-facing layers (`data.catalog`, `rl.loop`, `collect`, `eval`,
-  `forks`, `heuristic`, `storage.gameplay`, `studio`, `train`), keeping non-RL
-  code cleanly decoupled from `manabot`.
+  `src/jace/manabot_seam.py` imports upstream `manabot`, and upstream training
+  loops or learner recipes are never imported. Direct `managym` imports stay
+  inside designated engine-facing layers (`data.catalog`, `rl.loop`, `collect`,
+  `eval`, `forks`, `storage.gameplay`, `studio`, `train`), keeping pure math and
+  non-RL code decoupled from upstream `manabot`.
 - **Leaf packages never depend on higher orchestration.** Leaf packages
   (`modules`, `cards`, `data`, `storage.pretrain`) cannot import higher layers
   or `manabot_seam`; `jace.collect` cannot import `eval`, `forks`, or `train`;

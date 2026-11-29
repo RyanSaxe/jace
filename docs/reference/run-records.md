@@ -32,9 +32,9 @@ for pretraining (`jace.storage.pretrain`).
   so checkpoints play any legal deck. Each `forensics/iter-XXXX.json` lists
   `play`, `replay_train`, and `replay_eval` commands.
 
-## Pretraining runs (`jace.storage.pretrain`)
+## Locked run records (`jace.storage.pretrain`)
 
-`jace.pretrain.{draft,decks}` write to `--run-dir/<run_id>/`, with `<run_id>` =
+`jace.storage.pretrain.create_run` creates `<root>/<run_id>/`, with `<run_id>` =
 `<UTC timestamp>-<8-hex SHA-256 of identity>`:
 
 ```text
@@ -71,5 +71,3 @@ detect the unheld lock and append `interrupted`.
   appends the SHA-256 digest to `checkpoints/index.jsonl`.
 - `load_checkpoint(root, ref, into=model, keeping=embedding)` checks SHA-256
   before unpickling and skips `keeping` keys so shared card vectors stay intact.
-- `jace.pretrain.common.load_card_table` loads a `CardEncoder` (freezing it into
-  a `CardTable`) or an already-frozen `CardTable`.
