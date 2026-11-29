@@ -329,16 +329,31 @@ describe("TabletopBelief & Search UI", () => {
       expect(screen.getByText(/Turn 0 · Opening Hand vs V₀/i)).toBeInTheDocument();
     });
 
-    // Switch from Policy to Search and inspect Turn-0 V0 + Search results.
+    // Switch from Policy to Search and inspect Turn-0 V0 + Search results (98% gate enabled by default).
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => {
       expect(screen.getByText(/Search \(16w · 24p\)/i)).toBeInTheDocument();
     });
+    expect(searchBodies[0]?.confidence_skip_prob).toBe(0.98);
+    expect(searchBodies[0]?.prior_only).toBe(false);
     expect(screen.getByText("68.8%")).toBeInTheDocument();
     expect(screen.getByText("148 ms")).toBeInTheDocument();
     expect(screen.getByText("54.0%")).toBeInTheDocument();
     expect(screen.getByText("+7.2%")).toBeInTheDocument();
     expect(screen.getByText("Keep")).toBeInTheDocument();
+
+    // Toggle 98% gate off -> Always sends confidence_skip_prob: null.
+    fireEvent.click(screen.getByRole("button", { name: "98% gate" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Always" })).toBeInTheDocument();
+    });
+    expect(searchBodies[searchBodies.length - 1]?.confidence_skip_prob).toBeNull();
+    // Toggle back to 98% gate default.
+    fireEvent.click(screen.getByRole("button", { name: "Always" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "98% gate" })).toBeInTheDocument();
+    });
+    expect(searchBodies[searchBodies.length - 1]?.confidence_skip_prob).toBe(0.98);
 
     // Switch world budget to 32w.
     fireEvent.click(screen.getByRole("button", { name: "32w" }));

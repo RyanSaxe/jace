@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Literal
 
 import managym
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
 from managym.enums import ZoneEnum
 
 from jace.belief import (
@@ -31,6 +30,7 @@ from jace.collect.decks import HumanDeckCatalog, load_human_deck_catalog
 from jace.eval.deals import Deal, PlayerFn, PolicyPlayer, build_human_deals, heuristic_player
 from jace.forks.batch import _engine_error_types
 from jace.forks.search import extract_public_belief_inputs
+from jace.manabot_seam import load_checkpoint
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence

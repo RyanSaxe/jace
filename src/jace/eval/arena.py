@@ -495,6 +495,8 @@ def _resolve_arena_decks_path(runs_dir: Path, decks_path: Path | None) -> Path |
         return decks_path
     default_decks = runs_dir / "data" / "decks.pt"
     return default_decks if default_decks.exists() else None
+
+
 def _build_arena_deals(runs_dir: Path, *, deals: int, seed: int, decks_path: Path | None) -> list[Deal]:
     resolved_decks = _resolve_arena_decks_path(runs_dir, decks_path)
     if resolved_decks is not None:

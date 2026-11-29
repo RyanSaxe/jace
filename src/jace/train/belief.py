@@ -32,7 +32,7 @@ from jace.belief import (
     save_belief_net,
     save_format_prior,
 )
-from jace.cards import CardTable, own_parameters
+from jace.belief.embeddings import CardTable, own_parameters
 from jace.collect.decks import load_human_deck_catalog
 from jace.eval.arena import SearchConfigSummary
 from jace.forks.arena import run_search_arena_match

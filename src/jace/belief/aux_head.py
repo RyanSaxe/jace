@@ -17,7 +17,7 @@ from torch import Tensor, nn
 from jace.belief.model import _LOGIT_CLAMP, _normalize_deck_copies, _solve_hand_probs
 
 if TYPE_CHECKING:
-    from jace.cards import CardVectors
+    from jace.belief.embeddings import CardVectors
 
 __all__ = ("PolicyBeliefAuxHead",)
 

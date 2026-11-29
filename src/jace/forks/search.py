@@ -57,9 +57,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import managym
-    from manabot.backends.torch.policy import PolicyInference
-    from manabot.env.observation import ObservationSpace
     from torch import Tensor
+
+    from jace.manabot_seam import ObservationSpace, PolicyInference
 
 __all__ = (
     "SearchConfig",

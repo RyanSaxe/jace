@@ -22,6 +22,7 @@ from managym.enums import ActionSpaceEnum
 from pydantic import BaseModel, Field
 
 from jace.belief import (
+    BeliefHistoryBuffer,
     BeliefNet,
     BeliefOverride,
     BeliefState,
@@ -36,11 +37,12 @@ from jace.forks.search import (
     SearchConfig,
     SearchResult,
     build_belief_from_obs,
+    extract_public_belief_inputs,
     format_pin_materialization_warnings,
     run_local_search,
     sample_opponent_worlds,
 )
-from jace.studio.board import heuristic_win_estimate
+from jace.studio.board import seat_aligned_obs
 from jace.studio.replay import (
     RecordedGame,
     ReplayService,
@@ -73,6 +75,9 @@ _DEFAULT_V0_EQUITY = 0.5
 _Z_95 = 1.959963984540054
 
 
+_DEFAULT_CONFIDENCE_SKIP_PROB = 0.98
+
+
 class BeliefOverrideModel(BaseModel):
     pinned_in_hand: dict[str, int] = Field(default_factory=dict)
     excluded_cards: list[str] = Field(default_factory=list)
@@ -96,6 +101,7 @@ class SearchEvaluateRequest(BeliefInferRequest):
     ckpt_a: str = Field(default="heuristic", min_length=1, max_length=300)
     worlds: int = Field(default=16, ge=1, le=256)
     horizon_plies: int = Field(default=24, ge=1, le=240)
+    confidence_skip_prob: float | None = Field(default=_DEFAULT_CONFIDENCE_SKIP_PROB, ge=0.0, le=1.0)
     seed: int = 42
     override: BeliefOverrideModel | None = None
 
@@ -177,14 +183,15 @@ def _load_or_build_belief_artifacts(
 
 def _replay_step_or_404(
     replays: ReplayService, req: BeliefInferRequest
-) -> tuple[RecordedGame, managym.Env, managym.Observation]:
+) -> tuple[RecordedGame, managym.Env, managym.Observation, list[managym.Observation]]:
+    seen_obs: list[managym.Observation] = []
     try:
         game, env, obs, *_ = replays.replay_to_step(
-            run_id=req.run_id, iteration=req.iteration, game_idx=req.game_idx, step=req.step
+            run_id=req.run_id, iteration=req.iteration, game_idx=req.game_idx, step=req.step, on_obs=seen_obs.append
         )
     except (FileNotFoundError, IndexError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return game, env, obs
+    return game, env, obs, seen_obs
 
 
 def _compute_turn0_v0(
@@ -273,10 +280,22 @@ def _project_or_422(
 
 
 def _heuristic_leaf_score(cloned: managym.Env, obs: managym.Observation, *, hero_seat: int) -> float:
-    if not cloned.is_game_over():
-        return heuristic_win_estimate(obs, hero_seat=hero_seat)
-    winner = cloned.winner_index()
-    return 0.5 if winner is None else (1.0 if int(winner) == hero_seat else 0.0)
+    if cloned.is_game_over():
+        winner = cloned.winner_index()
+        return 0.5 if winner is None else (1.0 if int(winner) == hero_seat else 0.0)
+    hero_pack, opp_pack = seat_aligned_obs(obs, hero_seat=hero_seat)
+    life_diff = int(hero_pack[0].life) - int(opp_pack[0].life)
+    hero_stats = sum(
+        int(p.characteristics.power or 0) + int(p.characteristics.toughness or 0)
+        for p in hero_pack[1]
+        if p.characteristics.card_types.is_creature
+    )
+    opp_stats = sum(
+        int(p.characteristics.power or 0) + int(p.characteristics.toughness or 0)
+        for p in opp_pack[1]
+        if p.characteristics.card_types.is_creature
+    )
+    return round(max(0.05, min(0.95, 0.5 + 0.015 * life_diff + 0.012 * (hero_stats - opp_stats))), 4)
 
 
 def _score_heuristic_rollout(
@@ -379,18 +398,47 @@ def _format_search_actions(
     return rows
 
 
+def _build_replay_history(
+    seen_obs: list[managym.Observation], *, card_names: tuple[str, ...], acting_seat: int
+) -> tuple[BeliefHistoryBuffer, int]:
+    buf = BeliefHistoryBuffer(len(card_names))
+    for step_obs in seen_obs:
+        if int(step_obs.agent.player_index) != acting_seat:
+            continue
+        rev_s, sig_s, h_sz, l_sz = extract_public_belief_inputs(step_obs, card_names=card_names, hero_seat=acting_seat)
+        buf.record_step(revealed_counts=rev_s, gameplay_signals=sig_s, opp_hand_size=h_sz, opp_library_size=l_sz)
+    batch = buf.to_batch()
+    return buf, int(batch.mask.sum().item())
+
+
+def _has_active_override(override: BeliefOverride | None) -> bool:
+    if override is None:
+        return False
+    return bool(
+        any(v > 0 for v in override.pinned_in_hand.values())
+        or override.excluded_cards
+        or any(m != 1.0 for m in override.copy_multipliers.values())
+    )
+
+
 def _load_step_belief(
     req: BeliefInferRequest, *, runs_dir: Path, replays: ReplayService, index: StudioIndex
-) -> tuple[RecordedGame, managym.Env, managym.Observation, FormatPrior, BeliefState, torch.Tensor, bool]:
-    game, env, obs = _replay_step_or_404(replays, req)
+) -> tuple[RecordedGame, managym.Env, managym.Observation, FormatPrior, BeliefState, torch.Tensor, bool, int]:
+    game, env, obs, seen_obs = _replay_step_or_404(replays, req)
     prior, belief_net = _load_or_build_belief_artifacts(
         runs_dir=runs_dir, index=index, game=game, format_id=req.format_id
     )
     acting_seat = int(obs.agent.player_index)
+    history_buf, history_events = _build_replay_history(seen_obs, card_names=prior.card_names, acting_seat=acting_seat)
     belief, revealed = build_belief_from_obs(
-        obs, prior=prior, hero_seat=acting_seat, belief_net=belief_net, prior_only=req.prior_only
+        obs,
+        prior=prior,
+        hero_seat=acting_seat,
+        belief_net=belief_net,
+        prior_only=req.prior_only,
+        history=history_buf.to_batch(),
     )
-    return game, env, obs, prior, belief, revealed, belief_net is not None
+    return game, env, obs, prior, belief, revealed, belief_net is not None, history_events
 
 
 def _execute_search(
@@ -404,7 +452,14 @@ def _execute_search(
     copy_limits: torch.Tensor | None,
     override: BeliefOverride | None,
 ) -> SearchResult:
-    config = SearchConfig(worlds=req.worlds, horizon_plies=req.horizon_plies, prior_only=req.prior_only)
+    # Bypass the confidence gate when the user applied counterfactual belief overrides so worlds always re-evaluate.
+    effective_skip = None if _has_active_override(override) else req.confidence_skip_prob
+    config = SearchConfig(
+        worlds=req.worlds,
+        horizon_plies=req.horizon_plies,
+        prior_only=req.prior_only,
+        confidence_skip_prob=effective_skip,
+    )
     if req.ckpt_a == "heuristic":
         return _run_heuristic_search(
             env,
@@ -443,7 +498,7 @@ def register_belief_and_search_routes(
 ) -> None:
     @app.post("/api/belief/infer", summary="Infer full-format opponent belief and Turn-0 V0 equity")
     def belief_infer(req: BeliefInferRequest) -> dict[str, object]:
-        game, _, obs, _, belief, revealed, has_net = _load_step_belief(
+        game, _, obs, _, belief, revealed, has_net, history_events = _load_step_belief(
             req, runs_dir=runs_dir, replays=replays, index=index
         )
         acting_seat = int(obs.agent.player_index)
@@ -465,6 +520,7 @@ def register_belief_and_search_routes(
             "unedited_mass": unedited_mass,
             "prior_backend": str(belief.prior_backend),
             "has_belief_net": has_net,
+            "history_events": history_events,
             "acting_seat": acting_seat,
             "perspective": "hero" if acting_seat == game.hero_seat else "opponent",
             "matchup_equity": round(v0_equity, 4),
@@ -474,7 +530,7 @@ def register_belief_and_search_routes(
 
     @app.post("/api/belief/project", summary="Project user counterfactual belief overrides onto legal distribution")
     def belief_project(req: BeliefProjectRequest) -> dict[str, object]:
-        game, _, obs, prior, belief, revealed, has_net = _load_step_belief(
+        game, _, obs, prior, belief, revealed, has_net, history_events = _load_step_belief(
             req, runs_dir=runs_dir, replays=replays, index=index
         )
         acting_seat = int(obs.agent.player_index)
@@ -495,13 +551,14 @@ def register_belief_and_search_routes(
             "unedited_count": unedited_count,
             "unedited_mass": unedited_mass,
             "has_belief_net": has_net,
+            "history_events": history_events,
             "acting_seat": acting_seat,
             "perspective": "hero" if acting_seat == game.hero_seat else "opponent",
         }
 
     @app.post("/api/search/evaluate", summary="Run belief-conditioned multi-world local search on a step")
     def search_evaluate(req: SearchEvaluateRequest) -> dict[str, object]:
-        game, env, obs, prior, belief, revealed, _ = _load_step_belief(
+        game, env, obs, prior, belief, revealed, _, history_events = _load_step_belief(
             req, runs_dir=runs_dir, replays=replays, index=index
         )
         acting_seat = int(obs.agent.player_index)
@@ -520,11 +577,20 @@ def register_belief_and_search_routes(
         )
         v0_equity = float(belief.matchup_equity) if belief.matchup_equity is not None else _DEFAULT_V0_EQUITY
         v0_info = _compute_turn0_v0(obs, inference=inference, game=game, ckpt_a=req.ckpt_a, v0_equity=v0_equity)
+        skipped = (
+            result.worlds_sampled == 0
+            and req.worlds > 0
+            and req.confidence_skip_prob is not None
+            and len(result.action_values) > 1
+        )
         return {
             "chosen_action": int(result.chosen_action),
             "actions": _format_search_actions(obs, result, hero_seat=acting_seat),
             "worlds_sampled": int(result.worlds_sampled),
             "rollout_horizon": int(result.rollout_horizon or req.horizon_plies),
+            "confidence_skip_prob": req.confidence_skip_prob,
+            "skipped_by_confidence": skipped,
+            "history_events": history_events,
             "elapsed_ms": round(float(result.elapsed_ms), 1),
             "opp_hand_size": int(belief.opp_hand_size),
             "acting_seat": acting_seat,

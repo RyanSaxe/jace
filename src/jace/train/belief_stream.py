@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING
 
 import managym
 import torch
-from manabot.backends.torch.arrays import on_device
 from managym.enums import ZoneEnum
 from torch import Tensor, nn
 
@@ -38,10 +37,11 @@ from jace.belief import (
     save_belief_net,
     save_format_prior,
 )
-from jace.cards import CardTable, own_parameters
+from jace.belief.embeddings import CardTable, own_parameters
 from jace.forks.batch import _engine_error_types, _safe_encode_one
 from jace.forks.collect import concat_observation_batches
 from jace.forks.search import extract_public_belief_inputs
+from jace.manabot_seam import on_device
 from jace.storage.gameplay import RunLayout, append_metric
 from jace.train._belief_data import BeliefDataset, collect_belief_dataset, deck_count_vector
 from jace.train.belief import (
@@ -55,11 +55,8 @@ if TYPE_CHECKING:
     import argparse
     from pathlib import Path
 
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
-    from manabot.policy.prepare import Prepared
-
     from jace.collect.decks import HumanDeckCatalog
+    from jace.manabot_seam import ActorCritic, ObservationSpace, Prepared
     from jace.rl.loop import AuxLossFn, PrepareAuxFn
 
 __all__ = (

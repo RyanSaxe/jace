@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Self
 
 import managym
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
 
 from jace.belief import (
     BayesianDeckPoolPrior,
@@ -35,8 +34,8 @@ from jace.belief import (
 )
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.arena import ArenaMatchRecord, SearchConfigSummary, run_arena_match
-from jace.eval.deals import Deal, EnsemblePolicyPlayer, PlayerFn, PolicyPlayer
-from jace.eval.parallel import PairedDealResult, PlayerSpec, _open_spec_player
+from jace.eval.parallel import PairedDealResult
+from jace.eval.players import PlayerHandle, PlayerSpec, open_player
 from jace.forks.batch import _engine_error_types
 from jace.forks.search import (
     SearchConfig,
@@ -45,12 +44,13 @@ from jace.forks.search import (
     extract_public_belief_inputs,
     run_local_search,
 )
+from jace.manabot_seam import load_checkpoint
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from manabot.backends.torch.policy import ActorCritic
-    from manabot.env.observation import ObservationSpace
+    from jace.eval.deals import Deal
+    from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "SearchPlayer",
@@ -220,27 +220,28 @@ def resolve_search_player_spec(
 
 
 type ArenaPlayerSpec = PlayerSpec | SearchPlayerSpec
-type _RuntimePlayer = PlayerFn | SearchPlayer
+type _RuntimePlayer = PlayerHandle | SearchPlayer
 
 
-def _open_player(
-    spec: ArenaPlayerSpec, *, seed: int, deterministic: bool
-) -> tuple[_RuntimePlayer, PolicyPlayer | EnsemblePolicyPlayer | SearchPlayer | None]:
+def _enter_arena_player(
+    stack: contextlib.ExitStack, spec: ArenaPlayerSpec, *, seed: int, deterministic: bool
+) -> _RuntimePlayer:
     if not isinstance(spec, SearchPlayerSpec):
-        return _open_spec_player(spec, seed=seed, deterministic=deterministic)
+        return stack.enter_context(open_player(spec, seed=seed, deterministic=deterministic))
     policy = load_checkpoint(str(spec.checkpoint))[0].eval()
     if spec.device != "cpu":
         policy = policy.to(spec.device)
     net = load_belief_net(spec.belief_net_path) if spec.belief_net_path is not None else None
-    p = SearchPlayer(policy, policy.observation_space, prior=spec.prior, config=spec.search, belief_net=net, seed=seed)
-    return p, p
+    player = SearchPlayer(
+        policy, policy.observation_space, prior=spec.prior, config=spec.search, belief_net=net, seed=seed
+    )
+    return stack.enter_context(player)
 
 
 def _play_leg(
     deal: Deal, *, seat0: _RuntimePlayer, seat1: _RuntimePlayer, t0: _Timer, t1: _Timer, max_actions: int
 ) -> tuple[int | None, int, int]:
-    mem = (PolicyPlayer, EnsemblePolicyPlayer, SearchPlayer)
-    use_mem = any(isinstance(p, mem) and p.needs_decision_memory for p in (seat0, seat1))
+    use_mem = seat0.needs_decision_memory or seat1.needs_decision_memory
     env = managym.Env(seed=deal.seed, skip_trivial=True, decision_memory=use_mem)
     decisions, turns, winner = 0, 0, None
     try:
@@ -249,7 +250,7 @@ def _play_leg(
         while not term and not trunc and decisions < max_actions:
             actor, timer = (seat0, t0) if env.current_agent_index() == 0 else (seat1, t1)
             start = time.perf_counter()
-            act = actor.choose(env, obs)[0] if isinstance(actor, SearchPlayer) else actor(obs)
+            act = actor.choose(env, obs)[0] if isinstance(actor, SearchPlayer) else actor.select_action(obs, env=env)
             timer.ms, timer.count = timer.ms + (time.perf_counter() - start) * 1000.0, timer.count + 1
             obs, _, term, trunc, _ = env.step(act)
             decisions, turns = decisions + 1, max(turns, int(obs.turn.turn_number))
@@ -279,12 +280,9 @@ def _search_worker(
     spec_a, spec_b, indexed, seed, det, max_actions = args
     logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.set_num_threads(1)
-    pa, ca = _open_player(spec_a, seed=seed, deterministic=det)
-    pb, cb = _open_player(spec_b, seed=seed + 10_000, deterministic=det)
     with contextlib.ExitStack() as stack:
-        for ctx in (ca, cb):
-            if ctx is not None:
-                stack.enter_context(ctx)
+        pa = _enter_arena_player(stack, spec_a, seed=seed, deterministic=det)
+        pb = _enter_arena_player(stack, spec_b, seed=seed + 10_000, deterministic=det)
         return [_play_deal(i, d, player_a=pa, player_b=pb, max_actions=max_actions) for i, d in indexed]
 
 

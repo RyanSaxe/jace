@@ -14,9 +14,8 @@ from typing import override
 import torch
 from torch import Tensor, nn
 
+from jace.belief.embeddings import CardSetEncoder, CardVectors
 from jace.belief.types import FormatPrior
-from jace.cards import CardVectors
-from jace.decks.score import CardSetEncoder
 
 __all__ = (
     "MatchupPredictor",

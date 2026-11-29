@@ -1,10 +1,18 @@
 """Pure-tensor opponent belief inference, format deck priors, and pre-game `V_0` predictors.
 
-This package operates exclusively on PyTorch tensors and `jace.cards.CardVectors`
-with no engine (`managym`/`manabot`) dependencies.
+This package operates exclusively on PyTorch tensors and pure-tensor card tables
+(`jace.belief.embeddings`) with no engine (`managym`/`manabot`) dependencies.
 """
 
 from jace.belief.aux_head import PolicyBeliefAuxHead
+from jace.belief.embeddings import (
+    CardSetEncoder,
+    CardTable,
+    CardVectors,
+    EmptyCardSetError,
+    Scorer,
+    own_parameters,
+)
 from jace.belief.history import (
     HISTORY_EVENT_DIM,
     MAX_EARLIER_BELIEFS,
@@ -47,11 +55,16 @@ __all__ = (
     "BeliefNet",
     "BeliefOverride",
     "BeliefState",
+    "CardSetEncoder",
+    "CardTable",
+    "CardVectors",
+    "EmptyCardSetError",
     "FormatPrior",
     "MatchupPredictor",
     "PolicyBeliefAuxHead",
     "PriorBackend",
     "PriorBackendName",
+    "Scorer",
     "SetTransformerPrior",
     "age_encoding",
     "belief_loss",
@@ -61,6 +74,7 @@ __all__ = (
     "infer_belief_state",
     "load_belief_net",
     "load_format_prior",
+    "own_parameters",
     "pack_history_batches",
     "project_belief_overrides",
     "save_belief_net",
