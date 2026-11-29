@@ -17,9 +17,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional
 
+from jace.belief.embeddings import CardSetEncoder, CardVectors
 from jace.belief.types import FormatPrior
-from jace.cards import CardVectors
-from jace.decks.score import CardSetEncoder
 
 __all__ = (
     "BayesianDeckPoolPrior",

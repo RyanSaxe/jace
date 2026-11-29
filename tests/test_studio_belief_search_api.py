@@ -260,3 +260,76 @@ def test_saved_format_prior_and_invalid_format_id(tmp_path: Path) -> None:
         },
     )
     assert bad_fmt.status_code == 400
+
+
+def test_tabletop_feeds_multi_turn_history_and_defaults_98pct_gate(tmp_path: Path) -> None:
+    _seed_studio_run(tmp_path)
+    card_names = ("Boiling Rock Rioter", "Fire Lord Zuko", "Mountain", "Plains", "Swamp", "Zuko's Exile")
+    decks = torch.tensor(
+        [
+            [4.0, 2.0, 12.0, 12.0, 8.0, 2.0],
+            [2.0, 4.0, 14.0, 10.0, 6.0, 4.0],
+        ],
+        dtype=torch.float32,
+    )
+    prior = fit_format_prior("tla-hist", card_names, decks)
+    save_format_prior(tmp_path / "belief" / "tla-hist" / "prior.pt", prior)
+    net = BeliefNet(hidden_dim=16, use_history=True)
+    # Give history_fuse non-zero weights so multi-turn history observably shifts BeliefNet outputs.
+    assert net.history_fuse is not None
+    with torch.no_grad():
+        net.history_fuse.weight.fill_(0.25)
+        net.history_fuse.bias.fill_(0.1)
+    save_belief_net(tmp_path / "belief" / "tla-hist" / "belief_net.pt", net)
+
+    client = TestClient(create_app(StudioConfig(runs_dir=tmp_path, allow_scryfall_network=False)))
+    step0 = client.post(
+        "/api/belief/infer",
+        json={"run_id": "v2-test/belief-run", "iteration": 100, "game_idx": 0, "step": 0, "format_id": "tla-hist"},
+    )
+    step12 = client.post(
+        "/api/belief/infer",
+        json={"run_id": "v2-test/belief-run", "iteration": 100, "game_idx": 0, "step": 12, "format_id": "tla-hist"},
+    )
+    assert step0.status_code == 200
+    assert step12.status_code == 200
+    assert step0.json()["history_events"] >= 1
+    assert step12.json()["history_events"] > step0.json()["history_events"]
+
+    # Default search config uses 98% confidence gating + BeliefNet (prior_only=False).
+    default_search = client.post(
+        "/api/search/evaluate",
+        json={
+            "run_id": "v2-test/belief-run",
+            "iteration": 100,
+            "game_idx": 0,
+            "step": 12,
+            "format_id": "tla-hist",
+            "ckpt_a": "heuristic",
+            "worlds": 4,
+            "horizon_plies": 8,
+        },
+    )
+    assert default_search.status_code == 200
+    sbody = default_search.json()
+    assert sbody["confidence_skip_prob"] == 0.98
+    assert sbody["history_events"] == step12.json()["history_events"]
+    assert sbody["skipped_by_confidence"] is False
+
+    # Explicit null disables confidence gating cleanly.
+    always_search = client.post(
+        "/api/search/evaluate",
+        json={
+            "run_id": "v2-test/belief-run",
+            "iteration": 100,
+            "game_idx": 0,
+            "step": 12,
+            "format_id": "tla-hist",
+            "ckpt_a": "heuristic",
+            "worlds": 4,
+            "horizon_plies": 8,
+            "confidence_skip_prob": None,
+        },
+    )
+    assert always_search.status_code == 200
+    assert always_search.json()["confidence_skip_prob"] is None

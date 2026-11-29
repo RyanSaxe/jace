@@ -31,10 +31,10 @@ from jace.belief import (
     score_deck_vs_field,
     train_belief_net,
 )
-from jace.cards import CardTable, own_parameters
+from jace.belief.embeddings import CardTable, own_parameters
 
 if TYPE_CHECKING:
-    from jace.decks.score import Scorer
+    from jace.belief.embeddings import Scorer
 
 __all__ = ()
 

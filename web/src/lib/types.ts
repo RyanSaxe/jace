@@ -593,6 +593,7 @@ export interface BeliefInferResponse {
   unedited_mass: number;
   prior_backend: string;
   has_belief_net?: boolean;
+  history_events?: number;
   acting_seat?: number;
   perspective?: "hero" | "opponent";
   matchup_equity: number;
@@ -631,6 +632,9 @@ export interface SearchEvaluateResponse {
   actions: SearchActionRow[];
   worlds_sampled: number;
   rollout_horizon: number;
+  confidence_skip_prob?: number | null;
+  skipped_by_confidence?: boolean;
+  history_events?: number;
   elapsed_ms: number;
   opp_hand_size: number;
   acting_seat?: number;

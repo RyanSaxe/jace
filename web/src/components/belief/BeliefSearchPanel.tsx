@@ -47,27 +47,42 @@ export function BeliefSearchBar(props: { ctrl: TabletopBeliefDockProps }): React
       </div>
 
       {ctrl.mode === "search" ? (
-        <div className="flex items-center justify-between gap-1.5">
-          <fieldset
-            aria-label="Search world budget"
-            className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--surface-2)] p-0.5 m-0"
-          >
-            {WORLD_BUDGETS.map((budget) => (
-              <button
-                key={budget}
-                type="button"
-                onClick={(): void => ctrl.onChangeWorlds(budget)}
-                aria-pressed={ctrl.worlds === budget}
-                className={`px-1.5 py-0.5 rounded text-[10.5px] tabular cursor-pointer transition-colors ${
-                  ctrl.worlds === budget
-                    ? "bg-[var(--accent)] text-white font-semibold"
-                    : "text-[var(--text-2)] hover:text-[var(--text)]"
-                }`}
-              >
-                {budget}w
-              </button>
-            ))}
-          </fieldset>
+        <div className="flex items-center justify-between gap-1.5 flex-wrap">
+          <div className="inline-flex items-center gap-1">
+            <fieldset
+              aria-label="Search world budget"
+              className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--surface-2)] p-0.5 m-0"
+            >
+              {WORLD_BUDGETS.map((budget) => (
+                <button
+                  key={budget}
+                  type="button"
+                  onClick={(): void => ctrl.onChangeWorlds(budget)}
+                  aria-pressed={ctrl.worlds === budget}
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] tabular cursor-pointer transition-colors ${
+                    ctrl.worlds === budget
+                      ? "bg-[var(--accent)] text-white font-semibold"
+                      : "text-[var(--text-2)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  {budget}w
+                </button>
+              ))}
+            </fieldset>
+            <button
+              type="button"
+              onClick={ctrl.onToggleConfidenceGate}
+              aria-pressed={ctrl.confidenceGate}
+              title="Skip search rollouts when the raw policy is already at least 98% confident"
+              className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium cursor-pointer transition-colors ${
+                ctrl.confidenceGate
+                  ? "border-[var(--accent)]/50 bg-[var(--accent-soft)]/50 text-[var(--accent)]"
+                  : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:text-[var(--text)]"
+              }`}
+            >
+              {ctrl.confidenceGate ? "98% gate" : "Always"}
+            </button>
+          </div>
           <Button
             size="sm"
             variant="primary"
@@ -171,6 +186,17 @@ function SearchWarningsBanner(props: { warnings?: string[] }): ReactNode {
   );
 }
 
+function formatSearchHeading(
+  res: TabletopBeliefDockProps["searchResult"],
+  worlds: SearchWorldBudget,
+): string {
+  if (res?.skipped_by_confidence) {
+    const pct = Math.round((res.confidence_skip_prob ?? 0.98) * 100);
+    return `Search (${pct}% gate · 0w)`;
+  }
+  return res ? `Search (${res.worlds_sampled}w · ${res.rollout_horizon}p)` : `Search (${worlds}w)`;
+}
+
 export function SearchMovesList(props: {
   board: BoardState;
   ctrl: TabletopBeliefDockProps;
@@ -197,9 +223,7 @@ export function SearchMovesList(props: {
   }
   const res = ctrl.searchResult;
   const sorted = res ? res.actions.toSorted((a, b) => b.search_wr - a.search_wr) : [];
-  const title = res
-    ? `Search (${res.worlds_sampled}w · ${res.rollout_horizon}p)`
-    : `Search (${ctrl.worlds}w)`;
+  const title = formatSearchHeading(res, ctrl.worlds);
   let status = "Ready";
   if (res) status = `${Math.round(res.elapsed_ms)} ms`;
   else if (ctrl.searchBusy) status = "Running…";

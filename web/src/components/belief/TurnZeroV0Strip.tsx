@@ -116,11 +116,9 @@ export function TurnZeroV0Strip(props: {
       </div>
     );
   }
-  const { keepV, delta, rec } = resolveTurnZeroNumbers(
-    v0,
-    v0Equity,
-    props.evaluation.primary.wdl.win,
-  );
+  const primaryWin = props.evaluation.primary.wdl?.win ?? null;
+  if (v0 === null && primaryWin === null) return null;
+  const { keepV, delta, rec } = resolveTurnZeroNumbers(v0, v0Equity, primaryWin ?? 0.5);
   return (
     <OpeningHandV0Strip
       keepV={keepV}

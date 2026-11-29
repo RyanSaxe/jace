@@ -614,6 +614,7 @@ export async function postSearchEvaluate(
     worlds?: number;
     horizonPlies?: number;
     priorOnly?: boolean;
+    confidenceSkipProb?: number | null;
     seed?: number;
     override?: BeliefOverridePayload | null;
   },
@@ -632,6 +633,7 @@ export async function postSearchEvaluate(
       worlds: args.worlds ?? 16,
       horizon_plies: args.horizonPlies ?? 24,
       prior_only: args.priorOnly ?? false,
+      confidence_skip_prob: args.confidenceSkipProb === undefined ? 0.98 : args.confidenceSkipProb,
       seed: args.seed ?? 42,
       override: args.override ?? null,
     }),

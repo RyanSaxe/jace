@@ -1,4 +1,4 @@
-/** State hook, override helpers, and API dispatchers for Tabletop opponent belief and local search. */
+/** State hook, default 98% confidence-gate config, override helpers, and API dispatchers for Tabletop belief and search. */
 
 import { useState } from "react";
 import { useResetOnKey } from "@/hooks/useStudioData";
@@ -19,10 +19,13 @@ export const EMPTY_BELIEF_OVERRIDE: BeliefOverridePayload = {
   copy_multipliers: {},
 };
 
+export const DEFAULT_CONFIDENCE_SKIP_PROB = 0.98;
+
 export interface BeliefSearchState {
   mode: DockAnalysisMode;
   worlds: SearchWorldBudget;
   priorOnly: boolean;
+  confidenceGate: boolean;
   editorOpen: boolean;
   override: BeliefOverridePayload;
   belief: BeliefInferResponse | null;
@@ -38,6 +41,7 @@ export const INITIAL_BELIEF_SEARCH: BeliefSearchState = {
   mode: "policy",
   worlds: 16,
   priorOnly: false,
+  confidenceGate: true,
   editorOpen: false,
   override: EMPTY_BELIEF_OVERRIDE,
   belief: null,
@@ -53,6 +57,7 @@ export interface TabletopBeliefDockProps {
   mode: DockAnalysisMode;
   worlds: SearchWorldBudget;
   priorOnly: boolean;
+  confidenceGate: boolean;
   editorOpen: boolean;
   overrideCount: number;
   belief: BeliefInferResponse | null;
@@ -61,6 +66,7 @@ export interface TabletopBeliefDockProps {
   searchError: string | null;
   onChangeMode: (mode: DockAnalysisMode) => void;
   onChangeWorlds: (worlds: SearchWorldBudget) => void;
+  onToggleConfidenceGate: () => void;
   onRunSearch: () => void;
   onInferBelief: () => void;
   onToggleEditor: () => void;
@@ -173,13 +179,19 @@ function dispatchBeliefProject(
 
 function dispatchSearchEval(
   ctx: BeliefDispatchCtx,
-  opts: { worlds: SearchWorldBudget; priorOnly: boolean; override: BeliefOverridePayload },
+  opts: {
+    worlds: SearchWorldBudget;
+    priorOnly: boolean;
+    confidenceGate: boolean;
+    override: BeliefOverridePayload;
+  },
 ): void {
   const seq = ++nextSearchSeq;
   ctx.setState((p) => ({
     ...p,
     worlds: opts.worlds,
     priorOnly: opts.priorOnly,
+    confidenceGate: opts.confidenceGate,
     searchBusy: true,
     searchError: null,
   }));
@@ -188,6 +200,7 @@ function dispatchSearchEval(
     ckptA: ctx.ckptA,
     worlds: opts.worlds,
     priorOnly: opts.priorOnly,
+    confidenceSkipProb: opts.confidenceGate ? DEFAULT_CONFIDENCE_SKIP_PROB : null,
     override: countActiveOverrides(opts.override) > 0 ? opts.override : null,
   })
     .then((res) => {
@@ -219,6 +232,7 @@ export function buildBeliefControllers(args: {
       mode: state.mode,
       worlds: state.worlds,
       priorOnly: state.priorOnly,
+      confidenceGate: state.confidenceGate,
       editorOpen: state.editorOpen,
       overrideCount: countActiveOverrides(state.override),
       belief: state.belief,
@@ -232,15 +246,29 @@ export function buildBeliefControllers(args: {
         dispatchSearchEval(ctx, {
           worlds: state.worlds,
           priorOnly: state.priorOnly,
+          confidenceGate: state.confidenceGate,
           override: state.override,
         });
       },
       onChangeWorlds: (worlds): void =>
-        dispatchSearchEval(ctx, { worlds, priorOnly: state.priorOnly, override: state.override }),
+        dispatchSearchEval(ctx, {
+          worlds,
+          priorOnly: state.priorOnly,
+          confidenceGate: state.confidenceGate,
+          override: state.override,
+        }),
+      onToggleConfidenceGate: (): void =>
+        dispatchSearchEval(ctx, {
+          worlds: state.worlds,
+          priorOnly: state.priorOnly,
+          confidenceGate: !state.confidenceGate,
+          override: state.override,
+        }),
       onRunSearch: (): void =>
         dispatchSearchEval(ctx, {
           worlds: state.worlds,
           priorOnly: state.priorOnly,
+          confidenceGate: state.confidenceGate,
           override: state.override,
         }),
       onInferBelief: (): void => dispatchBeliefInfer(ctx, state.priorOnly),
@@ -278,6 +306,7 @@ export function buildBeliefControllers(args: {
           dispatchSearchEval(ctx, {
             worlds: state.worlds,
             priorOnly: state.priorOnly,
+            confidenceGate: state.confidenceGate,
             override: EMPTY_BELIEF_OVERRIDE,
           });
         }
@@ -287,6 +316,7 @@ export function buildBeliefControllers(args: {
         dispatchSearchEval(ctx, {
           worlds: state.worlds,
           priorOnly: state.priorOnly,
+          confidenceGate: state.confidenceGate,
           override: state.override,
         });
       },
@@ -308,6 +338,7 @@ export function useBeliefSearchState(
       mode: prev.mode,
       worlds: prev.worlds,
       priorOnly: prev.priorOnly,
+      confidenceGate: prev.confidenceGate,
     }));
   });
   return buildBeliefControllers({ target, ckptA, state, setState });

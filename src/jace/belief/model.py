@@ -16,11 +16,11 @@ from typing import override
 import torch
 from torch import Tensor, nn
 
+from jace.belief.embeddings import CardTable, CardVectors, own_parameters
 from jace.belief.history import HISTORY_EVENT_DIM, BeliefHistoryBatch, age_encoding
 from jace.belief.prior import BayesianDeckPoolPrior, PriorBackend, SetTransformerPrior
 from jace.belief.project import project_belief_overrides
 from jace.belief.types import BeliefState, FormatPrior, PriorBackendName
-from jace.cards import CardTable, CardVectors, own_parameters
 from jace.modules import encode_real, transformer
 
 __all__ = (
