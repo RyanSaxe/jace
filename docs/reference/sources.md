@@ -19,15 +19,17 @@ what jace does instead.
   AlphaZero updates this network continually, where AlphaGo Zero let a new
   network play only once it beat the best one by a 55% margin.
 
-  In jace, `jace.forks.search` implements belief-conditioned multi-world rollout
-  search over `K` sampled opponent hands with truncated value-head leaves
-  (`horizon_plies=24`) and shared world RNG across root actions. Current
-  `managym 0.2.6` world materialization (`scenario_force_card_in_hand`)
-  auto-pins publicly revealed opponent hand cards at 100% and samples hidden
-  hand slots from the opponent's instantiated library (open-decklist hidden-hand
-  search); true zero-leakage closed-decklist search requires a
-  library-replacement engine primitive. The continual updating is one reason the
-  learning deck score trains from the first iteration.
+  In jace, `jace.forks.search` (with `jace.forks._worlds`) implements
+  belief-conditioned multi-world rollout search over `K` sampled opponent hands
+  with truncated value-head leaves (`horizon_plies=24`) and shared world RNG
+  across root actions. On `managym 0.2.7`, closed-decklist search builds a
+  format-legal opponent hypothesis from `known_decklist` + belief samples +
+  pinned counterfactuals (including cards absent from the opponent's true deck),
+  calls `hypothesize_decklist` + `hidden_hand_constraints_json` +
+  `materialize_sampled_hand`, and reseeds live branch RNG via
+  `snapshot().restore(RestoreOptions.exact(reseed=...))` without touching public
+  zones. The continual updating is one reason the learning deck score trains
+  from the first iteration.
 
 - [Accelerating Self-Play Learning in Go](https://arxiv.org/abs/1902.10565).
   Wu, 2019. KataGo decouples value-head throughput from policy-target depth via
@@ -679,11 +681,12 @@ what jace does instead.
   the board encoding, scripted opponents, rating math and a PPO rule adapted
   from Ataraxos.
 
-  In jace, games run on `managym` with `manabot`'s `ActorCritic`,
-  `ObservationSpace`, and rollout collector behind a narrow import seam
-  (`jace.data.catalog`, `jace.rl.loop`, `jace.collect`, `jace.eval`,
-  `jace.forks`, `jace.storage.gameplay`, and `jace.train`), while all RL
-  algorithms live in `jace.rl`. Evaluation scores checkpoints against
+  In jace, games run on `managym` (0.2.7+), while all RL algorithms live in
+  `jace.rl` and `jace.policy` owns a Jace-native v11 `PolicyNet` directly on
+  `managym` and `jace.cards.packed_gru` with exact `.safetensors` parity for
+  existing checkpoints. Remaining upstream `manabot` imports stay isolated
+  inside the sole retirement seam `jace.manabot_seam` while rollout collection
+  migrates onto `managym.VectorEnv`. Evaluation scores checkpoints against
   `managym`'s `Heuristic` and random players, and `jace.cards` reads each card's
   engine program through `jace.data.catalog`.
 
