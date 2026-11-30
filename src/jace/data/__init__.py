@@ -22,6 +22,7 @@ from jace.data.programs import (
     UNKNOWN_TOKEN,
     ProgramTooLongError,
     program_tokens,
+    program_tokens_for_names,
 )
 from jace.data.seventeen_lands import SetData, SetNotDownloadedError, read_set
 from jace.data.store import CardColumnsError, StaleCacheError
@@ -46,5 +47,6 @@ __all__ = (
     "load_decks",
     "load_drafts",
     "program_tokens",
+    "program_tokens_for_names",
     "read_set",
 )

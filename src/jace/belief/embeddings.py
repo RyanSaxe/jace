@@ -1,20 +1,21 @@
-"""Pure-tensor card embedding tables and permutation-invariant set encoders for `jace.belief`.
+"""Pure-tensor card embedding re-exports and permutation-invariant set encoders for `jace.belief`.
 
-`CardTable` stores a frozen `[cards, width]` matrix as a registered PyTorch buffer so
+Re-exports `CardVectors`, `CardTable`, and `own_parameters` from `jace.cards` so
 `BeliefNet`, `SetTransformerPrior`, `MatchupPredictor` (`V_0`), and `PolicyBeliefAuxHead`
-all read fixed card vectors without per-card ID parameters. `CardSetEncoder` encodes a
-deck or multiset of cards as a permutation-invariant set of tokens with `log1p` copy-count
-features, and `own_parameters` excludes shared embedding parameters when building optimizers.
+all read card vectors through one canonical interface (whether backed by a live
+`PackedProgramEncoder` or a frozen `CardTable` buffer). `CardSetEncoder` encodes a
+deck or multiset of cards as a permutation-invariant set of tokens with `log1p`
+copy-count features.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol, override
+from typing import override
 
-import torch
 from torch import Tensor, nn
 
+from jace.cards import CardTable, CardVectors, own_parameters
 from jace.modules import DROPOUT, FEEDFORWARD_EXPANSION
 
 __all__ = (
@@ -27,47 +28,6 @@ __all__ = (
 )
 
 type Scorer = Callable[[Tensor], Tensor]
-
-
-class CardVectors(Protocol):
-    @property
-    def cards(self) -> int: ...
-
-    @property
-    def width(self) -> int: ...
-
-    @property
-    def device(self) -> torch.device: ...
-
-    def __call__(self, cards: Tensor) -> Tensor: ...
-
-
-class CardTable(nn.Module):
-    def __init__(self, table: Tensor) -> None:
-        super().__init__()
-        self.table: Tensor
-        self.register_buffer("table", table.detach().clone())
-
-    @property
-    def cards(self) -> int:
-        return self.table.shape[0]
-
-    @property
-    def width(self) -> int:
-        return self.table.shape[1]
-
-    @property
-    def device(self) -> torch.device:
-        return self.table.device
-
-    @override
-    def forward(self, cards: Tensor) -> Tensor:
-        return self.table[cards]
-
-
-def own_parameters(model: nn.Module, embedding: nn.Module) -> tuple[nn.Parameter, ...]:
-    shared = {id(parameter) for parameter in embedding.parameters()}
-    return tuple(parameter for parameter in model.parameters() if id(parameter) not in shared)
 
 
 class EmptyCardSetError(ValueError):

@@ -37,7 +37,6 @@ from jace.belief import (
     save_belief_net,
     save_format_prior,
 )
-from jace.belief.embeddings import CardTable, own_parameters
 from jace.forks.batch import _safe_encode_one, engine_error_types
 from jace.forks.collect import concat_observation_batches
 from jace.forks.search import extract_public_belief_inputs
@@ -46,9 +45,10 @@ from jace.storage.gameplay import RunLayout, append_metric
 from jace.train._belief_data import BeliefDataset, collect_belief_dataset, deck_count_vector
 from jace.train.belief import (
     _predict_belief_batched,
-    build_cooccurrence_card_table,
+    build_program_card_encoder,
     evaluate_belief_metrics,
     evaluate_v0_metrics,
+    save_v0_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -299,26 +299,25 @@ class BeliefStreamTrainer:
         self._aux_grad_pending = False
         self._last_aux_loss: float | None = None
 
-        # FormatPrior and CardTable stay strictly frozen on human train_decks (zero builder-deck drift).
+        # FormatPrior stays frozen on human train_decks; each task owns its packed-GRU program encoder.
         self.prior: FormatPrior = fit_format_prior(
             "tla-limited-rl-stream",
             catalog.card_names,
             catalog.train_decks,
             copy_limits=_copy_limits_for_catalog(catalog),
         )
-        self.card_table: CardTable = build_cooccurrence_card_table(catalog.train_decks)
         self.belief_net = BeliefNet(
             signal_dim=GAMEPLAY_SIGNAL_DIM,
             hidden_dim=spec.hidden_dim,
-            embedding=self.card_table,
+            embedding=build_program_card_encoder(catalog.card_names),
             dropout=0.2,
             use_history=True,
         ).to(self._device)
-        self.v0 = MatchupPredictor(self.card_table, width=32, layers=2, heads=4, dropout=0.3).to(self._device)
-        self._belief_opt = torch.optim.AdamW(
-            own_parameters(self.belief_net, self.card_table), lr=spec.lr, weight_decay=1e-2
-        )
-        self._v0_opt = torch.optim.AdamW(own_parameters(self.v0, self.card_table), lr=spec.lr, weight_decay=5e-2)
+        self.v0 = MatchupPredictor(
+            build_program_card_encoder(catalog.card_names), width=32, layers=2, heads=4, dropout=0.3
+        ).to(self._device)
+        self._belief_opt = torch.optim.AdamW(self.belief_net.parameters(), lr=spec.lr, weight_decay=1e-2)
+        self._v0_opt = torch.optim.AdamW(self.v0.parameters(), lr=spec.lr, weight_decay=5e-2)
 
         self.policy_aux_head: PolicyBeliefAuxHead | None = None
         self._aux_opt: torch.optim.Optimizer | None = None
@@ -329,12 +328,10 @@ class BeliefStreamTrainer:
                 raise ValueError(msg)
             self.policy_aux_head = PolicyBeliefAuxHead(
                 memory_dim=agent.config.hidden_dim,
-                embedding=self.card_table,
+                embedding=build_program_card_encoder(catalog.card_names),
                 hidden_dim=spec.hidden_dim,
             ).to(self._device)
-            self._aux_opt = torch.optim.AdamW(
-                own_parameters(self.policy_aux_head, self.card_table), lr=spec.lr, weight_decay=1e-2
-            )
+            self._aux_opt = torch.optim.AdamW(self.policy_aux_head.parameters(), lr=spec.lr, weight_decay=1e-2)
 
         self._rows: deque[_StreamRow] = deque(maxlen=spec.capacity)
         self._aux_rows: deque[_PolicyAuxRow] = deque(maxlen=max(512, spec.policy_aux_batch_size * 16))
@@ -559,14 +556,7 @@ class BeliefStreamTrainer:
         belief_dir = self._layout.root / "belief"
         belief_dir.mkdir(parents=True, exist_ok=True)
         save_belief_net(belief_dir / "belief_net.pt", self.belief_net)
-        torch.save(
-            {
-                "width": self.v0.width,
-                "card_table": self.card_table.table.detach().cpu(),
-                "state_dict": self.v0.state_dict(),
-            },
-            belief_dir / "v0.pt",
-        )
+        save_v0_checkpoint(belief_dir / "v0.pt", self.v0)
         if not self.spec.enabled or self.spec.eval_games <= 0:
             return None
         if self._val_ds is None:
