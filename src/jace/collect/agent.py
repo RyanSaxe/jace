@@ -1,27 +1,14 @@
-"""Shared v11 policy construction and decision-memory-safe rollout IPC helpers.
+"""Shared v11 `PolicyNet` construction and RL component builders for self-play.
 
-Centralizes `ActorCritic` + `ObservationSpace` creation across self-play loops,
+Centralizes `PolicyNet` + `ObservationSpec` creation across self-play loops,
 multi-process rollout workers, and batched counterfactual fork workers so every
 process constructs identical v11 observation capacities (including optional
-decision-memory buffers, `stream_norm`, and `focus_film`). Also packs
-`RecordedObservations.memory` prefixes into compact `MemoryArchive` payloads for
-multiprocessing IPC.
+`stream_norm`, `focus_film`, and `live_tokens`).
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import TYPE_CHECKING, Literal
-
-from jace.manabot_seam import (
-    ActorCritic,
-    MemoryArchive,
-    ModelConfig,
-    ObservationConfig,
-    ObservationSpace,
-    archive_memory,
-    restore_memory,
-)
+from jace.policy import ObservationSpec, PolicyNet, PolicySpec
 from jace.rl import (
     CreditFn,
     DampedSchedule,
@@ -35,83 +22,31 @@ from jace.rl import (
     top_fraction,
 )
 
-if TYPE_CHECKING:
-    from jace.manabot_seam import RolloutBatch
-
 __all__ = (
-    "DECISION_MEMORY_CAPACITIES",
-    "DecisionMemoryKind",
     "build_agent",
     "build_damped_rl_components",
-    "pack_batch_for_ipc",
-    "unpack_batch_from_ipc",
 )
-
-type DecisionMemoryKind = Literal["none", "gru", "transformer"]
-
-DECISION_MEMORY_CAPACITIES: tuple[int, int, int, int] = (1024, 8192, 256, 16384)
 
 
 def build_agent(
     *,
     hidden_dim: int = 64,
     attention_layers: int = 2,
-    decision_memory: DecisionMemoryKind = "none",
     stream_norm: bool = False,
     focus_film: bool = False,
     bucketed_shapes: bool = True,
     live_tokens: bool = False,
-) -> tuple[ActorCritic, ObservationSpace]:
-    """Build a Jace v2 `ActorCritic` and matching v11 `ObservationSpace`.
-
-    When `decision_memory` is `"none"`, leaves all four decision-memory observation
-    capacities at zero for exact backwards compatibility with stateless checkpoints.
-    When set to `"gru"` or `"transformer"`, populates `DECISION_MEMORY_CAPACITIES`
-    so native collectors and scalar environments capture opponent decision history.
-    """
-    if decision_memory == "none":
-        obs_cfg = ObservationConfig(policy_input_version=11, max_cards_per_player=80, max_permanents_per_player=64)
-    else:
-        max_records, max_details, max_refs, max_members = DECISION_MEMORY_CAPACITIES
-        obs_cfg = ObservationConfig(
-            policy_input_version=11,
-            max_cards_per_player=80,
-            max_permanents_per_player=64,
-            max_decision_records=max_records,
-            max_decision_reference_details=max_details,
-            max_decision_references=max_refs,
-            max_decision_members=max_members,
-        )
-    obs_space = ObservationSpace(obs_cfg)
-    model_cfg = ModelConfig(
-        world="world",
+) -> tuple[PolicyNet, ObservationSpec]:
+    obs_spec = ObservationSpec(max_cards_per_player=80, max_permanents_per_player=64)
+    policy_spec = PolicySpec(
         hidden_dim=hidden_dim,
         attention_layers=attention_layers,
         num_attention_heads=4,
         policy_film=True,
         focus_film=focus_film,
         stream_norm=stream_norm,
-        value_kind="categorical_wdl",
-        value_aggregation="masked_mean",
-        decision_memory=decision_memory,
     )
-    return ActorCritic(obs_space, model_cfg, bucketed_shapes=bucketed_shapes, live_tokens=live_tokens), obs_space
-
-
-def pack_batch_for_ipc(batch: RolloutBatch) -> tuple[RolloutBatch, MemoryArchive | None]:
-    recorded = batch.recorded
-    if recorded.memory_capacities is None:
-        return batch, None
-    archive = archive_memory(recorded.memory, recorded.memory_capacities)
-    stripped = replace(recorded, memory=(), memory_capacities=None)
-    return replace(batch, recorded=stripped), archive
-
-
-def unpack_batch_from_ipc(batch: RolloutBatch, archive: MemoryArchive | None) -> RolloutBatch:
-    if archive is None:
-        return batch
-    restored = restore_memory(archive)
-    return replace(batch, recorded=replace(batch.recorded, memory=restored, memory_capacities=archive.capacities))
+    return PolicyNet(obs_spec, policy_spec, bucketed_shapes=bucketed_shapes, live_tokens=live_tokens), obs_spec
 
 
 def build_damped_rl_components(

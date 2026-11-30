@@ -1,27 +1,28 @@
 id: jace.pure-rl-math-boundaries
 language: Python
 severity: error
-message: Pure RL modules (src/jace/rl/* except __init__.py and loop.py) must not import jace.rl.loop, jace.manabot_seam, cards, data, collect, eval, forks, storage, or train.
+message: Pure RL modules (src/jace/rl/* except __init__.py, loop.py, and rollout.py) must not import jace.rl.loop, jace.rl.rollout, jace.policy, cards, data, collect, eval, forks, storage, or train.
 files:
   - src/jace/rl/**/*.py
 ignores:
   - src/jace/rl/__init__.py
   - src/jace/rl/loop.py
+  - src/jace/rl/rollout.py
 rule:
   any:
     - kind: import_from_statement
       has:
         field: module_name
-        regex: ^jace\.(cards|data|collect|eval|forks|manabot_seam|storage|train|rl\.loop)(\.|$)
+        regex: ^jace\.(cards|data|policy|collect|eval|forks|storage|train|rl\.(loop|rollout))(\.|$)
     - kind: import_statement
       has:
         any:
           - kind: dotted_name
-            regex: ^jace\.(cards|data|collect|eval|forks|manabot_seam|storage|train|rl\.loop)(\.|$)
+            regex: ^jace\.(cards|data|policy|collect|eval|forks|storage|train|rl\.(loop|rollout))(\.|$)
           - kind: aliased_import
             has:
               kind: dotted_name
-              regex: ^jace\.(cards|data|collect|eval|forks|manabot_seam|storage|train|rl\.loop)(\.|$)
+              regex: ^jace\.(cards|data|policy|collect|eval|forks|storage|train|rl\.(loop|rollout))(\.|$)
 metadata:
   byor:
     rationale: >

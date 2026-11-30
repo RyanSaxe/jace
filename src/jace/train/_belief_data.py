@@ -30,7 +30,7 @@ from jace.collect.decks import HumanDeckCatalog, load_human_deck_catalog
 from jace.eval.deals import Deal, PlayerFn, PolicyPlayer, build_human_deals, heuristic_player
 from jace.forks.batch import engine_error_types
 from jace.forks.search import extract_public_belief_inputs
-from jace.manabot_seam import load_checkpoint
+from jace.policy import load_policy
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -133,7 +133,6 @@ def _worker_collect(
     args: tuple[Path | None, list[Deal], tuple[str, ...], int, int, int, bool],
 ) -> tuple[list[_GameRow], list[tuple[Tensor, Tensor, float]]]:
     ckpt_path, deals, card_names, seed, max_actions, sample_stride, deterministic = args
-    logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.set_num_threads(1)
     name_to_idx = {name: i for i, name in enumerate(card_names)}
     rows_all: list[_GameRow] = []
@@ -156,8 +155,8 @@ def _worker_collect(
                 outcomes_all.append(outcome)
         return rows_all, outcomes_all
 
-    policy = load_checkpoint(str(ckpt_path))[0].eval()
-    player = PolicyPlayer(policy, policy.observation_space, seed=seed, deterministic=deterministic)
+    policy, obs_spec = load_policy(ckpt_path, bucketed_shapes=True)
+    player = PolicyPlayer(policy.eval(), obs_spec, seed=seed, deterministic=deterministic)
     use_mem = player.needs_decision_memory
     with player:
         for deal in deals:

@@ -1,22 +1,21 @@
 """Behavior tests for Academy-native experiment run storage.
 
 Verifies run directory creation and collision refusal, JSONL metric and forensics
-persistence, portable safetensors round-tripping through `manabot`, and policy
+persistence, portable safetensors round-tripping through `jace.policy`, and policy
 registration through `managym.policy.PolicyRegistry`. Every check runs against a
-temporary directory using real `ActorCritic` weights and `ObservationSpace` v11
+temporary directory using real `PolicyNet` weights and `ObservationSpec` v11
 layouts so Academy admission stays verified end to end.
 """
 
 import json
 from pathlib import Path
 
+import managym
 import pytest
-from manabot.backends.torch.checkpoint import load_checkpoint
-from manabot.backends.torch.policy import ActorCritic
-from manabot.env.observation import ObservationSpace
-from manabot.infra.config import ModelConfig, ObservationConfig
 from managym.policy import PolicyRegistry, PolicySpec
 
+from jace.collect.agent import build_agent
+from jace.policy import load_policy
 from jace.storage.gameplay import (
     RunExistsError,
     RunLayout,
@@ -62,17 +61,7 @@ def test_resume_layout_creates_missing_forensics_and_games_dirs(tmp_path: Path) 
 
 
 def test_saved_policy_checkpoint_reloads_and_registers_in_academy(tmp_path: Path) -> None:
-    obs_space = ObservationSpace(ObservationConfig())
-    model_cfg = ModelConfig(
-        world="world",
-        hidden_dim=32,
-        attention_layers=1,
-        num_attention_heads=4,
-        policy_film=True,
-        value_kind="categorical_wdl",
-        value_aggregation="masked_mean",
-    )
-    agent = ActorCritic(obs_space, model_cfg)
+    agent, obs_space = build_agent(hidden_dim=32, attention_layers=1)
     layout = create_run(runs_dir=tmp_path, experiment="bench", run_id="r3", config={"model": "tiny"})
 
     checkpoint_path, spec_path = save_policy_checkpoint(
@@ -85,14 +74,28 @@ def test_saved_policy_checkpoint_reloads_and_registers_in_academy(tmp_path: Path
     assert checkpoint_path.is_file()
     assert spec_path.is_file()
 
-    reloaded, reloaded_space = load_checkpoint(str(checkpoint_path))
-    assert reloaded.config.value_kind == "categorical_wdl"
-    assert reloaded_space.config.policy_input_version == 11
+    reloaded, reloaded_space = load_policy(checkpoint_path)
+    assert reloaded.policy_spec.value_kind == "categorical_wdl"
+    assert reloaded_space.policy_input_version == 11
 
     spec = PolicySpec.read(spec_path)
+    assert spec.provider == "jace"
     registry = PolicyRegistry()
     policy_id = registry.register(spec, name=spec_path.stem)
     assert registry.aliases[spec_path.stem] == policy_id
+
+    deck_key = managym.authored_deck_keys("elemental-world-v2")[0]
+    deck = dict(managym.authored_deck_setup("elemental-world-v2", deck_key).decklist)
+    setup = [managym.PlayerConfig("P0", deck), managym.PlayerConfig("P1", deck)]
+    env = managym.Env(seed=7)
+    obs, _ = env.reset(setup)
+    seat = int(obs.agent.player_index)
+    runner = registry.load(policy_id, setup, seat=seat, seed=11)
+    try:
+        action = runner(env, obs)
+        assert 0 <= action < len(obs.action_space.actions)
+    finally:
+        runner.close()
 
     commands = academy_commands(layout, iteration=5)
     assert str(spec_path) in commands["play"]

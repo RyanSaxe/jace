@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import managym
 import pytest
 import torch
-from manabot.backends.torch.checkpoint import save_checkpoint
 from managym.enums import ActionSpaceEnum, ZoneEnum
 
 from jace.belief import BeliefOverride, fit_format_prior
@@ -30,6 +29,7 @@ from jace.forks.search import (
     run_local_search,
     sample_opponent_worlds,
 )
+from jace.policy import PolicyScope, save_policy
 
 
 def _advance_to_branchable_priority(
@@ -143,7 +143,6 @@ def test_run_local_search_truncated_and_terminal() -> None:
     agent, obs_space = build_agent(
         hidden_dim=16,
         attention_layers=1,
-        decision_memory="none",
         bucketed_shapes=True,
         live_tokens=False,
     )
@@ -151,7 +150,7 @@ def test_run_local_search_truncated_and_terminal() -> None:
     num_actions = len(obs.action_space.actions)
     assert num_actions >= 2
 
-    with agent.inference_scope() as scope:
+    with PolicyScope(agent) as scope:
         trunc_res = run_local_search(
             env,
             obs,
@@ -191,13 +190,12 @@ def test_arena_match_wired_search_and_cli_sweep(tmp_path: Path) -> None:
     agent, obs_space = build_agent(
         hidden_dim=16,
         attention_layers=1,
-        decision_memory="none",
         bucketed_shapes=True,
         live_tokens=False,
     )
     agent.eval()
     ckpt_path = tmp_path / "tiny-policy.safetensors"
-    save_checkpoint(agent, obs_space, ckpt_path, player_configs=None)
+    save_policy(agent, obs_space, path=ckpt_path)
 
     # Verify search_config_a on pure jace.eval.arena.run_arena_match fails clearly without deal_runner,
     # and run_search_arena_match rejects non-checkpoint specs clearly.
@@ -451,11 +449,9 @@ def test_adaptive_search_gating_and_two_stage_probe_expansion() -> None:
     hero_seat = int(obs.agent.player_index)
     prior = fit_arena_format_prior(format_id="elemental-test")
     belief, revealed = build_belief_from_obs(obs, prior=prior, hero_seat=hero_seat, prior_only=True)
-    agent, obs_space = build_agent(
-        hidden_dim=16, attention_layers=1, decision_memory="none", bucketed_shapes=True, live_tokens=False
-    )
+    agent, obs_space = build_agent(hidden_dim=16, attention_layers=1, bucketed_shapes=True, live_tokens=False)
     agent.eval()
-    with agent.inference_scope() as scope:
+    with PolicyScope(agent) as scope:
         skipped = run_local_search(
             env,
             obs,

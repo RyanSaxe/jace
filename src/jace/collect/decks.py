@@ -19,7 +19,7 @@ import torch
 from torch import Tensor
 
 from jace.data.store import SPLIT_KEYS
-from jace.manabot_seam import UniformDecks
+from jace.rl.rollout import DeckSource
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from managym.disclosure import DecklistDisclosure
 
 __all__ = (
+    "DeckSource",
     "HumanDeckCatalog",
     "build_curriculum_deck_source",
     "build_curriculum_stage_pools",
@@ -321,7 +322,7 @@ def build_human_deck_source(
     seed: int,
     allowed_cards: frozenset[str] | None = None,
     decklists: DecklistDisclosure = "closed",
-) -> UniformDecks:
+) -> DeckSource:
     sampled = sample_human_decks(
         catalog,
         split="train",
@@ -329,7 +330,7 @@ def build_human_deck_source(
         seed=seed,
         allowed_cards=allowed_cards,
     )
-    return UniformDecks(
+    return DeckSource(
         decks=tuple(deck for _, deck in sampled),
         entry_ids=tuple(name for name, _ in sampled),
         decklists=decklists,
@@ -356,7 +357,7 @@ def build_curriculum_deck_source(
     stage_pools: Sequence[tuple[int, int, frozenset[str]]],
     blend_updates: int = 10,
     decklists: DecklistDisclosure = "closed",
-) -> UniformDecks:
+) -> DeckSource:
     stages = [(size, start_u) for size, start_u, _ in stage_pools]
     pool_map = {size: cards for size, _, cards in stage_pools}
     prev_size, next_size, next_share = curriculum_blend_spec(update_idx, stages=stages, blend_updates=blend_updates)
@@ -373,7 +374,7 @@ def build_curriculum_deck_source(
                 catalog, split="train", count=next_count, seed=seed + 17, allowed_cards=pool_map[next_size]
             )
         )
-    return UniformDecks(
+    return DeckSource(
         decks=tuple(deck for _, deck in sampled),
         entry_ids=tuple(f"{name}-c{pos}" for pos, (name, _) in enumerate(sampled)),
         decklists=decklists,

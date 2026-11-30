@@ -13,15 +13,14 @@ from __future__ import annotations
 import math
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-import managym
 import torch
 
 from jace.eval.players import is_registered_player, open_player
-from jace.manabot_seam import ObservationSpace, load_checkpoint
 from jace.modules import default_device_name
+from jace.policy import ObservationSpec, PolicyNet, PolicyScope, encode_observations, load_policy
 from jace.studio.forking import BranchStepEvent, ForkEdit, apply_fork_and_branch, apply_fork_edits
 from jace.studio.replay import serialize_legal_actions
 from jace.studio.runs import resolve_run_dir
@@ -30,7 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from jace.manabot_seam import ActorCritic, PolicyInference
+    import managym
 
 __all__ = (
     "BranchStepEvent",
@@ -49,9 +48,9 @@ _BATCH_CHUNK_SIZE = 64
 
 @dataclass(slots=True)
 class _CachedModel:
-    agent: ActorCritic
-    obs_space: ObservationSpace
-    scope: PolicyInference
+    agent: PolicyNet
+    obs_space: ObservationSpec
+    scope: PolicyScope
     device: str
 
 
@@ -84,16 +83,16 @@ def _format_checkpoint_label(ref: str) -> str:
     return ref
 
 
-def _active_obs_space(space: ObservationSpace, max_actions: int) -> ObservationSpace:
-    if max_actions > space.config.max_actions:
-        return ObservationSpace(space.config.model_copy(update={"max_actions": max_actions}))
+def _active_obs_space(space: ObservationSpec, max_actions: int) -> ObservationSpec:
+    if max_actions > space.max_actions:
+        return replace(space, max_actions=max_actions)
     return space
 
 
 def _move_cached_to_cpu(cached: _CachedModel) -> None:
     cached.scope.__exit__(None, None, None)
     cached.agent.to("cpu")
-    new_scope = cached.agent.inference_scope()
+    new_scope = PolicyScope(cached.agent)
     new_scope.__enter__()
     cached.scope = new_scope
     cached.device = "cpu"
@@ -158,7 +157,7 @@ def _forward_batch_full(
         chunk_seats = hero_seats[start : start + _BATCH_CHUNK_SIZE]
         max_actions = max((len(obs.action_space.actions) for obs in chunk), default=1)
         active_space = _active_obs_space(cached.obs_space, max_actions)
-        obs_batch = managym.encode_observation_batch(chunk, active_space.layout, active_space.config.action_overflow)
+        obs_batch = encode_observations(chunk, active_space)
         logits, value_out = _run_forward_distribution(cached, obs_batch)
         probs_tensor = torch.softmax(logits, dim=-1).cpu()
         for row_idx, obs in enumerate(chunk):
@@ -241,18 +240,17 @@ class InferenceEngine:
         if cached is not None:
             self._cache.move_to_end(key)
             return cached
-        loaded = load_checkpoint(key)
-        agent, obs_space = loaded[0], loaded[1]
+        agent, obs_space = load_policy(path, bucketed_shapes=True)
         agent.eval()
         device = self._preferred_device
         try:
             agent.to(device)
-            scope = agent.inference_scope()
+            scope = PolicyScope(agent)
             scope.__enter__()
         except RuntimeError:
             device = "cpu"
             agent.to(device)
-            scope = agent.inference_scope()
+            scope = PolicyScope(agent)
             scope.__enter__()
         model = _CachedModel(agent=agent, obs_space=obs_space, scope=scope, device=device)
         self._cache[key] = model
@@ -266,7 +264,7 @@ class InferenceEngine:
         *,
         run_id: str,
         checkpoint_name: str,
-        fn: Callable[[PolicyInference, ObservationSpace], T],
+        fn: Callable[[PolicyScope, ObservationSpec], T],
     ) -> T:
         ckpt_path = self._resolve_checkpoint(run_id, checkpoint_name)
         with self._lock:

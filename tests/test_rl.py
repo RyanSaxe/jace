@@ -9,24 +9,13 @@ scale, and end-to-end self-play plus frozen historical snapshot rollouts on v11 
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import managym
 import numpy as np
 import pytest
 import torch
-from manabot.backends.torch.collection import CollectionSession
-from manabot.backends.torch.policy import ActorCritic
-from manabot.env.match import Match, Reward
-from manabot.env.observation import ObservationSpace
-from manabot.infra.config import ModelConfig, ObservationConfig, RewardConfig
-from manabot.training.decks import UniformDecks
-from manabot.training.rollout.collection import RolloutBatch, close_collector, collect, open_collector
 from torch import nn
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
+from jace.collect.agent import build_agent
 from jace.rl import (
     DampedSchedule,
     DecaySchedule,
@@ -50,8 +39,7 @@ from jace.rl import (
     top_fraction,
     train_self_play,
 )
-
-_collect_rollout: Callable[..., RolloutBatch] = collect
+from jace.rl.rollout import DeckSource, RolloutBatch, RolloutCollector, RolloutCollectorConfig
 
 
 def test_gae_wdl_cuts_credit_strictly_at_episode_boundaries() -> None:
@@ -243,18 +231,8 @@ def test_train_self_play_supports_unnormalized_damped_schedule_and_snapshot_pool
         managym.Deck(dict(setup.decklist), dict(setup.sideboard))
         for setup in (managym.authored_deck_setup("elemental-world-v2", key) for key in keys)
     )
-    source = UniformDecks(decks=decks, decklists="closed", sampling="uniform-independent-v1")
-    obs_space = ObservationSpace(ObservationConfig())
-    model_cfg = ModelConfig(
-        world="world",
-        hidden_dim=32,
-        attention_layers=1,
-        num_attention_heads=4,
-        policy_film=True,
-        value_kind="categorical_wdl",
-        value_aggregation="masked_mean",
-    )
-    agent = ActorCritic(obs_space, model_cfg, bucketed_shapes=True, live_tokens=False)
+    source = DeckSource(decks=decks, decklists="closed", sampling="uniform-independent-v1")
+    agent, obs_space = build_agent(hidden_dim=32, attention_layers=1, bucketed_shapes=True, live_tokens=False)
     optimizer = torch.optim.Adam(agent.parameters(), lr=1e-4)
     schedule = DampedSchedule(total_updates=2)
     seen_adv_max: list[float] = []
@@ -327,77 +305,34 @@ def test_bucketed_minibatch_order_groups_similar_sizes_and_preserves_permutation
 
 
 def test_merge_rollout_batches_preserves_rows_and_packed_actions() -> None:
-    obs_space = ObservationSpace(
-        ObservationConfig(policy_input_version=11, max_cards_per_player=40, max_permanents_per_player=32)
-    )
-    agent = ActorCritic(
-        obs_space,
-        ModelConfig(
-            world="world",
-            hidden_dim=32,
-            attention_layers=1,
-            num_attention_heads=4,
-            policy_film=True,
-            value_kind="categorical_wdl",
-            value_aggregation="masked_mean",
-        ),
-        bucketed_shapes=True,
-        live_tokens=False,
-    ).eval()
+    agent, obs_space = build_agent(hidden_dim=32, attention_layers=1, bucketed_shapes=True, live_tokens=False)
+    agent.eval()
     deck = managym.Deck({"Mountain": 24, "Llanowar Elves": 16})
-    source = UniformDecks(decks=(deck, deck), decklists="closed", sampling="uniform-independent-v1")
-    reward = Reward(RewardConfig())
+    source = DeckSource(decks=(deck, deck), decklists="closed", sampling="uniform-independent-v1")
     batches = []
     for seed in (1, 2):
-        collector = open_collector(
-            obs_space,
-            Match(source.match_config()),
-            reward,
-            num_envs=2,
-            seed=seed,
-            opponent_mode="self",
-            numerics=CollectionSession(device="cpu", seed=seed),
-            learning_seats="both",
-            batch_closure="complete-games",
-            deck_source=source,
-        )
-        try:
-            batches.append(_collect_rollout(collector, agent, 4))
-        finally:
-            close_collector(collector)
+        cfg = RolloutCollectorConfig(num_envs=2, seed=seed, collect_device="cpu")
+        with RolloutCollector(obs_space, cfg, deck_source=source) as collector:
+            batches.append(collector.collect(agent, steps_per_env=4))
 
     merged = RolloutBatch.concatenate(batches)
     expected_rows = sum(int(batch.actions.size) for batch in batches)
     assert int(merged.actions.size) == expected_rows
     assert int(merged.dones.sum()) == sum(int(batch.dones.sum()) for batch in batches)
     np.testing.assert_array_equal(merged.actions, np.concatenate([b.actions for b in batches], axis=0))
-    obs_last = merged.observations(np.array([expected_rows - 1], dtype=np.int64))
-    obs_orig = batches[-1].observations(np.array([int(batches[-1].actions.size) - 1], dtype=np.int64))
-    np.testing.assert_array_equal(obs_last.log_probabilities, obs_orig.log_probabilities)
+    width = int(merged.action_counts.max())
+    merged_last = merged.behavior_log_prob_matrix(np.array([expected_rows - 1], dtype=np.int64), width=width)
+    orig_last = batches[-1].behavior_log_prob_matrix(
+        np.array([int(batches[-1].actions.size) - 1], dtype=np.int64), width=width
+    )
+    np.testing.assert_array_equal(merged_last, orig_last)
 
 
 def test_epoch_catalog_cache_updates_semantic_card_weights() -> None:
-    obs_space = ObservationSpace(
-        ObservationConfig(policy_input_version=11, max_cards_per_player=40, max_permanents_per_player=32)
-    )
-    agent = ActorCritic(
-        obs_space,
-        ModelConfig(
-            world="world",
-            hidden_dim=32,
-            attention_layers=1,
-            num_attention_heads=4,
-            policy_film=True,
-            value_kind="categorical_wdl",
-            value_aggregation="masked_mean",
-        ),
-        bucketed_shapes=True,
-        live_tokens=False,
-    )
-    assert agent.semantic_cards is not None
+    agent, obs_space = build_agent(hidden_dim=32, attention_layers=1, bucketed_shapes=True, live_tokens=False)
     before = {name: param.detach().clone() for name, param in agent.semantic_cards.named_parameters()}
     deck = managym.Deck({"Mountain": 24, "Llanowar Elves": 16})
-    source = UniformDecks(decks=(deck, deck), decklists="closed", sampling="uniform-independent-v1")
+    source = DeckSource(decks=(deck, deck), decklists="closed", sampling="uniform-independent-v1")
     optimizer = torch.optim.Adam(agent.parameters(), lr=1e-3)
     train_self_play(
         agent,

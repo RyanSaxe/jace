@@ -1,33 +1,25 @@
 """Persistent multi-process CPU rollout collector for Jace v2 self-play.
 
-Upstream `manabot`'s single-process collector caps thread concurrency at four and hits
-Python GIL contention well below the sixteen cores of an Apple M3 Max. Spawning one
-persistent CPU worker process per core (with `torch.set_num_threads(1)` inside each
-process) collects complete-game rollouts in parallel for both current-self play and
-frozen-snapshot opponents, then merges every worker's `RolloutBatch` into one flat
-batch for MPS learning. Only rank 0 writes Academy training replays so concurrent
-processes never interleave JSONL records.
+Spawning one persistent CPU worker process per core (with `torch.set_num_threads(1)`
+inside each process) collects complete-game rollouts in parallel for both current-self
+play and frozen-snapshot opponents, then merges every worker's `RolloutBatch` into one
+flat batch for accelerator learning. Only rank 0 writes Academy training replays so
+concurrent processes never interleave JSONL records.
 """
 
 from __future__ import annotations
 
-import logging
 import multiprocessing as mp
 from dataclasses import dataclass
-from functools import partial
 from queue import Empty
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import torch
 
-from jace.collect.agent import (
-    DecisionMemoryKind,
-    build_agent,
-    pack_batch_for_ipc,
-    unpack_batch_from_ipc,
-)
+from jace.collect.agent import build_agent
 from jace.collect.decks import (
+    DeckSource,
     HumanDeckCatalog,
     build_curriculum_deck_source,
     build_human_deck_source,
@@ -36,31 +28,19 @@ from jace.collect.decks import (
     needs_curriculum_refresh,
     top_card_pool,
 )
-from jace.manabot_seam import (
-    CollectionSession,
-    Collector,
-    GameAttempt,
+from jace.rl.rollout import (
     GameErrorPolicy,
-    GameErrorState,
-    Match,
-    MatchConfig,
-    Reward,
-    RewardConfig,
     RolloutBatch,
-    UniformDecks,
-    close_collector,
-    collect,
-    collect_pair,
-    open_collector,
-    settle,
+    RolloutCollector,
+    RolloutCollectorConfig,
+    collect_snapshot_rollout,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from multiprocessing.process import BaseProcess
     from pathlib import Path
 
-    from jace.manabot_seam import ActorCritic, MemoryArchive, ObservationSpace
+    from jace.policy import ObservationSpec, PolicyNet
     from jace.rl.pool import SnapshotEntry
 
 __all__ = (
@@ -68,29 +48,35 @@ __all__ = (
     "WorkerPoolConfig",
 )
 
-_MIN_CROSS_BALANCED_ENVS = 4
 _POLL_TIMEOUT_S = 5.0
 _GAME_ERROR_POLICY = GameErrorPolicy(threshold=0.05, window=200, warmup=100, recover_capacity=True)
-_LOGGER = logging.getLogger(__name__)
-_collect_rollout: Callable[..., RolloutBatch] = collect
-_collect_pair_rollout: Callable[..., tuple[RolloutBatch, RolloutBatch]] = collect_pair
-_open_collector: Callable[..., Collector] = open_collector
 
 type _WorkerTask = tuple[int, dict[str, torch.Tensor], dict[str, torch.Tensor] | None] | None
-type _WorkerResult = (
-    tuple[int, RolloutBatch, MemoryArchive | None] | tuple[Literal["ready"], int] | tuple[Literal["error"], int, str]
-)
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerReady:
+    rank: int
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerBatch:
+    rank: int
+    batch: RolloutBatch
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerError:
+    rank: int
+    message: str
+
+
+type _WorkerResult = _WorkerReady | _WorkerBatch | _WorkerError
 
 
 def _worker_error_types() -> tuple[type[BaseException], ...]:
     panic_types = tuple(cls for cls in BaseException.__subclasses__() if cls.__name__ == "PanicException")
     return (*panic_types, Exception)
-
-
-def _record_game_attempt(state: GameErrorState, attempt: GameAttempt, *, rank: int) -> GameErrorState:
-    if attempt.outcome != "completed":
-        _LOGGER.warning("worker %d isolated %s (seed=%d): %s", rank, attempt.outcome, attempt.seed, attempt.error)
-    return settle(state, attempt, _GAME_ERROR_POLICY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +86,6 @@ class WorkerPoolConfig:
     steps_per_env: int
     hidden_dim: int
     attention_layers: int
-    decision_memory: DecisionMemoryKind = "none"
     stream_norm: bool = False
     focus_film: bool = False
     seed: int = 1
@@ -116,71 +101,16 @@ class WorkerPoolConfig:
     start_update: int = 1
 
 
-def _sample_pair_match(deck_source: UniformDecks, rng: np.random.Generator) -> Match:
-    players = deck_source.players()
-    hero = players[int(rng.integers(0, len(players)))]
-    villain = players[int(rng.integers(0, len(players)))]
-    disclosure = "open" if deck_source.decklists == "open" else "closed"
-    return Match(
-        MatchConfig(
-            world="world",
-            decklists=disclosure,
-            hero_deck=dict(hero.decklist),
-            hero_sideboard=dict(hero.sideboard),
-            villain_deck=dict(villain.decklist),
-            villain_sideboard=dict(villain.sideboard),
-        )
-    )
-
-
-def _build_worker_agent(cfg: WorkerPoolConfig) -> tuple[ActorCritic, ObservationSpace]:
+def _build_worker_agent(cfg: WorkerPoolConfig) -> tuple[PolicyNet, ObservationSpec]:
     agent, obs_space = build_agent(
         hidden_dim=cfg.hidden_dim,
         attention_layers=cfg.attention_layers,
-        decision_memory=cfg.decision_memory,
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         bucketed_shapes=True,
         live_tokens=False,
     )
     return agent.eval(), obs_space
-
-
-def _collect_snapshot_on_worker(
-    agent: ActorCritic,
-    opponent: ActorCritic,
-    *,
-    obs_space: ObservationSpace,
-    deck_source: UniformDecks,
-    reward: Reward,
-    cfg: WorkerPoolConfig,
-    seed: int,
-    rank: int,
-    rng: np.random.Generator,
-) -> RolloutBatch:
-    pair_match = _sample_pair_match(deck_source, rng)
-    curriculum = "cross-balanced" if cfg.envs_per_worker % _MIN_CROSS_BALANCED_ENVS == 0 else "fixed"
-    session = CollectionSession(device="cpu", seed=seed)
-    collector = _open_collector(
-        obs_space,
-        pair_match,
-        reward,
-        num_envs=cfg.envs_per_worker,
-        seed=seed,
-        opponent_mode="learning",
-        opponent_agent=opponent,
-        numerics=session,
-        learning_seats="both",
-        matchup_curriculum=curriculum,
-        batch_closure="complete-games",
-        workers=1,
-        game_errors=_GAME_ERROR_POLICY,
-        record_attempt=partial(_record_game_attempt, rank=rank),
-    )
-    try:
-        return _collect_pair_rollout(collector, agent, cfg.steps_per_env)[0]
-    finally:
-        close_collector(collector)
 
 
 def _build_worker_deck_source(
@@ -190,7 +120,7 @@ def _build_worker_deck_source(
     allowed_cards: frozenset[str] | None,
     seed: int,
     update_idx: int,
-) -> UniformDecks:
+) -> DeckSource:
     if catalog is not None and cfg.curriculum_pools:
         return build_curriculum_deck_source(
             catalog,
@@ -203,40 +133,34 @@ def _build_worker_deck_source(
     if catalog is not None:
         return build_human_deck_source(catalog, count=cfg.shard_size, seed=seed, allowed_cards=allowed_cards)
     named_decks = elemental_decks()
-    return UniformDecks(
+    return DeckSource(
         decks=tuple(deck for _, deck in named_decks), decklists="closed", sampling="uniform-independent-v1"
     )
 
 
 def _open_worker_collector(
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     *,
-    deck_source: UniformDecks,
-    reward: Reward,
+    deck_source: DeckSource,
     cfg: WorkerPoolConfig,
     worker_seed: int,
     rank: int,
     games_path: Path | None,
     record_fraction: float,
-) -> Collector:
-    match = Match(deck_source.match_config())
-    session = CollectionSession(device="cpu", seed=worker_seed)
-    return _open_collector(
+) -> RolloutCollector:
+    return RolloutCollector(
         obs_space,
-        match,
-        reward,
-        num_envs=cfg.envs_per_worker,
-        seed=worker_seed,
-        opponent_mode="self",
-        numerics=session,
-        learning_seats="both",
-        batch_closure="complete-games",
+        RolloutCollectorConfig(
+            num_envs=cfg.envs_per_worker,
+            seed=worker_seed,
+            collect_device="cpu",
+            native_workers=1,
+            games_path=games_path,
+            record_fraction=record_fraction,
+            error_policy=_GAME_ERROR_POLICY,
+            label=f"worker {rank}",
+        ),
         deck_source=deck_source,
-        workers=1,
-        game_errors=_GAME_ERROR_POLICY,
-        record_attempt=partial(_record_game_attempt, rank=rank),
-        games_path=games_path,
-        record_fraction=record_fraction,
     )
 
 
@@ -270,21 +194,19 @@ def _run_worker_loop(
     agent, obs_space = _build_worker_agent(cfg)
     opponent = _build_worker_agent(cfg)[0] if cfg.enable_snapshots else None
     rng = np.random.default_rng(worker_seed + 500)
-    reward = Reward(RewardConfig())
     # Only rank 0 writes Academy training replays so processes never interleave JSONL lines.
     games_path = cfg.games_path if rank == 0 else None
     record_fraction = min(1.0, cfg.record_fraction * cfg.num_workers) if rank == 0 else 0.0
     collector = _open_worker_collector(
         obs_space,
         deck_source=deck_source,
-        reward=reward,
         cfg=cfg,
         worker_seed=worker_seed,
         rank=rank,
         games_path=games_path,
         record_fraction=record_fraction,
     )
-    res_queue.put(("ready", rank))
+    res_queue.put(_WorkerReady(rank))
     try:
         while True:
             task = req_queue.get()
@@ -292,7 +214,7 @@ def _run_worker_loop(
                 break
             update_idx, agent_weights, opp_weights = task
             if _should_refresh_shard(cfg, has_catalog=catalog is not None, update_idx=update_idx):
-                close_collector(collector)
+                collector.close()
                 refresh_seed = worker_seed + update_idx * 37
                 deck_source = _build_worker_deck_source(
                     cfg, catalog=catalog, allowed_cards=allowed_cards, seed=refresh_seed, update_idx=update_idx
@@ -300,7 +222,6 @@ def _run_worker_loop(
                 collector = _open_worker_collector(
                     obs_space,
                     deck_source=deck_source,
-                    reward=reward,
                     cfg=cfg,
                     worker_seed=refresh_seed,
                     rank=rank,
@@ -311,24 +232,29 @@ def _run_worker_loop(
             agent.clear_cache()
             if opp_weights is not None and opponent is not None:
                 opponent.load_state_dict(opp_weights)
-                opponent.cache_programs()
-                batch = _collect_snapshot_on_worker(
+                opponent.clear_cache()
+                snap_cfg = RolloutCollectorConfig(
+                    num_envs=cfg.envs_per_worker,
+                    seed=worker_seed + 10_000 + update_idx,
+                    collect_device="cpu",
+                    native_workers=1,
+                    error_policy=_GAME_ERROR_POLICY,
+                    label=f"worker {rank} snapshot",
+                )
+                batch = collect_snapshot_rollout(
                     agent,
                     opponent,
-                    obs_space=obs_space,
+                    obs_spec=obs_space,
                     deck_source=deck_source,
-                    reward=reward,
-                    cfg=cfg,
-                    seed=worker_seed + 10_000 + update_idx,
-                    rank=rank,
+                    cfg=snap_cfg,
+                    steps_per_env=cfg.steps_per_env,
                     rng=rng,
                 )
             else:
-                batch = _collect_rollout(collector, agent, cfg.steps_per_env)
-            packed, archive = pack_batch_for_ipc(batch)
-            res_queue.put((rank, packed, archive))
+                batch = collector.collect(agent, steps_per_env=cfg.steps_per_env)
+            res_queue.put(_WorkerBatch(rank, batch))
     finally:
-        close_collector(collector)
+        collector.close()
 
 
 def _worker_main(
@@ -338,12 +264,11 @@ def _worker_main(
     req_queue: mp.Queue[_WorkerTask],
     res_queue: mp.Queue[_WorkerResult],
 ) -> None:
-    logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.set_num_threads(1)
     try:
         _run_worker_loop(rank, cfg, req_queue=req_queue, res_queue=res_queue)
     except _worker_error_types() as exc:
-        res_queue.put(("error", rank, f"{type(exc).__name__}: {exc}"))
+        res_queue.put(_WorkerError(rank, f"{type(exc).__name__}: {exc}"))
 
 
 class MultiProcessCollector:
@@ -401,14 +326,16 @@ class MultiProcessCollector:
                     msg = f"rollout worker exited unexpectedly: {dead}"
                     raise RuntimeError(msg) from None
                 continue
-            if item[0] == "error":
-                msg = f"rollout worker {item[1]} failed: {item[2]}"
-                raise RuntimeError(msg)
-            return item
+            match item:
+                case _WorkerError(rank=rank, message=message):
+                    msg = f"rollout worker {rank} failed: {message}"
+                    raise RuntimeError(msg)
+                case _:
+                    return item
 
     def collect(
         self,
-        agent: ActorCritic,
+        agent: PolicyNet,
         *,
         opponent_entry: SnapshotEntry | None,
         update_idx: int,
@@ -427,8 +354,8 @@ class MultiProcessCollector:
         ordered: dict[int, RolloutBatch] = {}
         for _ in range(self._cfg.num_workers):
             item = self._get_result()
-            if isinstance(item[0], int):
-                ordered[item[0]] = unpack_batch_from_ipc(item[1], item[2])
+            if isinstance(item, _WorkerBatch):
+                ordered[item.rank] = item.batch
         return RolloutBatch.concatenate([ordered[rank] for rank in sorted(ordered)])
 
     def close(self) -> None:

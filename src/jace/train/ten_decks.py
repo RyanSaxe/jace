@@ -1,15 +1,14 @@
 """Train a Jace self-play agent on the authored 10-deck lab with Academy-native artifacts.
 
-Wires `jace.rl`, `jace.collect`, `jace.eval`, `jace.forks`, and `jace.storage.gameplay`
-over the ten closed-decklist `elemental-world-v2` decks using upstream `manabot` v11
-observations and `ActorCritic` (`policy_film=True`, `categorical_wdl`, `masked_mean`).
+Wires `jace.rl`, `jace.policy`, `jace.collect`, `jace.eval`, `jace.forks`, and
+`jace.storage.gameplay` over the ten closed-decklist `elemental-world-v2` decks using
+Jace's v11 `PolicyNet` (`policy_film=True`, `categorical_wdl`, `masked_mean`).
 Supports decaying damped-KL schedules, raw unnormalized win-probability advantages, a
 historical snapshot opponent pool, and full Academy replays.
 """
 
 import argparse
 import copy
-import logging
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -20,7 +19,7 @@ from typing import Literal
 import torch
 
 from jace.collect.agent import build_agent
-from jace.collect.decks import elemental_decks
+from jace.collect.decks import DeckSource, elemental_decks
 from jace.collect.pool import MultiProcessCollector, WorkerPoolConfig
 from jace.eval import (
     Deal,
@@ -31,8 +30,8 @@ from jace.eval import (
     run_forensics,
 )
 from jace.forks.collect import ForkCollectorPool, ForkConfig
-from jace.manabot_seam import ActorCritic, ObservationSpace, UniformDecks, load_checkpoint
 from jace.modules import default_device_name
+from jace.policy import ObservationSpec, PolicyNet, load_policy
 from jace.rl import (
     CollectFn,
     CreditFn,
@@ -169,10 +168,10 @@ def _select_components(cfg: LabConfig) -> tuple[CreditFn, SelectFn, LossFn, Loss
 
 
 def _evaluate_and_save(
-    agent: ActorCritic,
-    baseline: ActorCritic,
+    agent: PolicyNet,
+    baseline: PolicyNet,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     layout: RunLayout,
     iteration: int,
     deals: Sequence[Deal],
@@ -271,10 +270,9 @@ def run_ten_deck_lab(cfg: LabConfig) -> RunLayout:
     closed-decklist decks (optionally mixing frozen historical snapshots), and evaluates
     every `cfg.eval_every` updates plus the final checkpoint with Academy replay logs.
     """
-    logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.manual_seed(cfg.seed)
     named_decks = elemental_decks()
-    deck_source = UniformDecks(
+    deck_source = DeckSource(
         decks=tuple(deck for _, deck in named_decks),
         decklists="closed",
         sampling="uniform-independent-v1",
@@ -286,7 +284,7 @@ def run_ten_deck_lab(cfg: LabConfig) -> RunLayout:
         live_tokens=False,
     )
     if cfg.init_checkpoint is not None:
-        loaded_policy = load_checkpoint(str(cfg.init_checkpoint))[0]
+        loaded_policy = load_policy(cfg.init_checkpoint)[0]
         agent.load_state_dict(loaded_policy.state_dict())
     baseline = copy.deepcopy(agent).to("cpu").eval()
     credit, select, loss, loss_schedule = _select_components(cfg)
@@ -389,7 +387,7 @@ def run_ten_deck_lab(cfg: LabConfig) -> RunLayout:
     with ExitStack() as stack:
         collect_fn, fork_pool = _open_pools(stack, cfg=cfg, layout=layout)
 
-        def prepare_aux(cur_agent: ActorCritic, update_idx: int) -> AuxLossFn | None:
+        def prepare_aux(cur_agent: PolicyNet, update_idx: int) -> AuxLossFn | None:
             if cfg.fork_config is None or fork_pool is None:
                 return None
             aux_fn, f_stats = fork_pool.prepare_joint_aux(

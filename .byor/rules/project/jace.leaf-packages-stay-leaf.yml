@@ -1,7 +1,7 @@
 id: jace.leaf-packages-stay-leaf
 language: Python
 severity: error
-message: Leaf packages (cards, data, modules, storage.__init__, storage.pretrain) must not import rl, collect, eval, forks, manabot_seam, storage.gameplay, or train.
+message: Leaf packages (cards, data, modules, storage.__init__, storage.pretrain) must not import policy, rl, collect, eval, forks, storage.gameplay, or train.
 files:
   - src/jace/cards/**
   - src/jace/data/**
@@ -13,16 +13,16 @@ rule:
     - kind: import_from_statement
       has:
         field: module_name
-        regex: ^jace\.(rl|collect|eval|forks|manabot_seam|storage\.gameplay|train)(\.|$)
+        regex: ^jace\.(policy|rl|collect|eval|forks|storage\.gameplay|train)(\.|$)
     - kind: import_statement
       has:
         any:
           - kind: dotted_name
-            regex: ^jace\.(rl|collect|eval|forks|manabot_seam|storage\.gameplay|train)(\.|$)
+            regex: ^jace\.(policy|rl|collect|eval|forks|storage\.gameplay|train)(\.|$)
           - kind: aliased_import
             has:
               kind: dotted_name
-              regex: ^jace\.(rl|collect|eval|forks|manabot_seam|storage\.gameplay|train)(\.|$)
+              regex: ^jace\.(policy|rl|collect|eval|forks|storage\.gameplay|train)(\.|$)
 metadata:
   byor:
     rationale: >

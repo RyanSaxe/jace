@@ -1,8 +1,9 @@
 """Academy-native experiment run storage for checkpoints, metrics, games, and forensics.
 
 Every training run writes to one self-contained directory under
-`<runs_dir>/<experiment>/<run_id>/` using upstream `manabot` and `managym` formats so
-every trained checkpoint and recorded game opens directly in Academy without conversion.
+`<runs_dir>/<experiment>/<run_id>/` using Academy-compatible `.safetensors` and
+`managym` formats so every trained checkpoint and recorded game opens directly in
+Academy without conversion.
 Evaluation checkpoints use portable `.safetensors` containers beside companion
 `PolicySpec` JSON files, compact `bf16` weight snapshots (`weights-u*.pt`) track dense
 early progression without optimizer state, atomic `resume-state.pt` files preserve full
@@ -20,10 +21,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from jace.manabot_seam import load_checkpoint, save_checkpoint
+from jace.policy import ObservationSpec, PolicyNet, load_policy, save_policy
 
 if TYPE_CHECKING:
-    from jace.manabot_seam import ActorCritic, ObservationSpace
     from jace.rl.ema import EmaWeights
     from jace.rl.pool import SnapshotPool, StepRecord
 
@@ -116,9 +116,9 @@ def create_run(
 
 
 def save_policy_checkpoint(
-    agent: ActorCritic,
+    agent: PolicyNet,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     layout: RunLayout,
     iteration: int,
     deterministic: bool = False,
@@ -133,10 +133,10 @@ def save_policy_checkpoint(
     Returns `(checkpoint_path, policy_spec_path)`.
     """
     checkpoint_path = layout.checkpoint_path(iteration)
-    save_checkpoint(agent, obs_space, checkpoint_path, player_configs=None, extra=extra)
+    save_policy(agent, obs_space, path=checkpoint_path, extra=extra)
     spec_path = layout.policy_spec_path(iteration)
     spec = {
-        "provider": "manabot",
+        "provider": "jace",
         "artifact": str(checkpoint_path.resolve()),
         "config": {"deterministic": deterministic},
     }
@@ -202,7 +202,7 @@ def save_resume_state(
     iteration: int,
     optimizer: torch.optim.Optimizer,
     snapshot_pool: SnapshotPool | None,
-    agent: ActorCritic | None = None,
+    agent: PolicyNet | None = None,
     ema: EmaWeights | None = None,
 ) -> Path:
     payload: dict[str, object] = {
@@ -225,7 +225,7 @@ def save_resume_state(
 def load_resume_state(
     layout: RunLayout,
     *,
-    agent: ActorCritic,
+    agent: PolicyNet,
     optimizer: torch.optim.Optimizer,
     snapshot_pool: SnapshotPool | None,
     ema: EmaWeights | None = None,
@@ -242,7 +242,7 @@ def load_resume_state(
         agent.load_state_dict(live_state)
     else:
         ckpt_path = Path(str(state["checkpoint"]))
-        agent.load_state_dict(load_checkpoint(str(ckpt_path))[0].state_dict())
+        agent.load_state_dict(load_policy(ckpt_path)[0].state_dict())
     if device is not None:
         agent.to(device)
     optimizer.load_state_dict(state["optimizer"])
@@ -253,7 +253,7 @@ def load_resume_state(
     return iteration
 
 
-def _restore_ema_state(ema: EmaWeights | None, raw_state: object, *, agent: ActorCritic) -> None:
+def _restore_ema_state(ema: EmaWeights | None, raw_state: object, *, agent: PolicyNet) -> None:
     if ema is None:
         return
     if isinstance(raw_state, Mapping):
@@ -294,7 +294,7 @@ def save_weight_snapshot(
     layout: RunLayout,
     *,
     iteration: int,
-    agent: ActorCritic,
+    agent: PolicyNet,
     ema: EmaWeights | None = None,
 ) -> Path:
     """Atomically write compact bf16 live and optional EMA weights without optimizer state.

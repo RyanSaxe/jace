@@ -14,7 +14,7 @@ import math
 import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 import managym
 import torch
@@ -29,10 +29,7 @@ from jace.eval._puzzles_render import (
     load_puzzles,
     puzzles_path,
 )
-from jace.manabot_seam import evaluate_observation
-
-if TYPE_CHECKING:
-    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
+from jace.policy import ObservationSpec, PolicyNet, PolicyScope, encode_observations, evaluate_observation
 
 __all__ = (
     "PUZZLE_DEFAULT_PLAYOUTS",
@@ -214,10 +211,10 @@ def _spawn_paired_branches(
 
 
 def _batch_policy_probs(
-    scope: PolicyInference, obs_list: Sequence[managym.Observation], *, obs_space: ObservationSpace
+    scope: PolicyScope, obs_list: Sequence[managym.Observation], *, obs_space: ObservationSpec
 ) -> list[tuple[float, ...]]:
     step_errors = engine_step_errors()
-    max_actions = obs_space.config.max_actions
+    max_actions = obs_space.max_actions
     batch_rows: list[tuple[int, managym.Observation, int]] = []
     probs_out: list[tuple[float, ...]] = [()] * len(obs_list)
     for idx, obs in enumerate(obs_list):
@@ -226,22 +223,20 @@ def _batch_policy_probs(
             batch_rows.append((idx, obs, count))
         else:
             try:
-                probs_out[idx], _ = evaluate_observation(scope, obs_space, obs)
+                probs_out[idx], _ = evaluate_observation(scope, obs, obs_spec=obs_space)
             except step_errors:
                 probs_out[idx] = ()
     if batch_rows:
-        encoded = managym.encode_observation_batch(
-            [row[1] for row in batch_rows], obs_space.layout, obs_space.config.action_overflow
-        )
+        encoded = encode_observations([row[1] for row in batch_rows], obs_space)
         with torch.no_grad():
-            logits, _ = scope.agent(scope.prepare(encoded))
+            logits, _ = scope.net(scope.prepare(encoded))
             probs_t = torch.softmax(logits, dim=-1).cpu()
         for row_idx, (out_idx, _, count) in enumerate(batch_rows):
             probs_out[out_idx] = tuple(probs_t[row_idx, :count].tolist())
     return probs_out
 
 
-def _make_agent_chooser(scope: PolicyInference, *, obs_space: ObservationSpace) -> ActionChooser:
+def _make_agent_chooser(scope: PolicyScope, *, obs_space: ObservationSpec) -> ActionChooser:
     def _choose(obs_list: Sequence[PuzzleObservation], rngs: Sequence[random.Random]) -> list[int]:
         native = [obs for obs in obs_list if isinstance(obs, managym.Observation)]
         if len(native) != len(obs_list):
@@ -298,8 +293,8 @@ def _validate_verify_args(
     *,
     best_action: int,
     alt_action: int,
-    playout_agent: ActorCritic | None,
-    obs_space: ObservationSpace | None,
+    playout_agent: PolicyNet | None,
+    obs_space: ObservationSpec | None,
     playouts: int,
     max_plies: int,
 ) -> None:
@@ -329,8 +324,8 @@ def verify_puzzle_candidate(
     *,
     best_action: int,
     alt_action: int,
-    playout_agent: ActorCritic | None = None,
-    obs_space: ObservationSpace | None = None,
+    playout_agent: PolicyNet | None = None,
+    obs_space: ObservationSpec | None = None,
     playouts: int = PUZZLE_DEFAULT_PLAYOUTS,
     max_plies: int = PUZZLE_MIN_MAX_PLIES,
     min_margin: float = PUZZLE_MIN_MARGIN,
@@ -361,7 +356,7 @@ def verify_puzzle_candidate(
     if action_chooser is not None:
         _run_branches_to_limit(branches, chooser=action_chooser, max_plies=max_plies)
     elif playout_agent is not None and obs_space is not None:
-        with playout_agent.inference_scope() as scope:
+        with PolicyScope(playout_agent) as scope:
             chooser = _make_agent_chooser(scope, obs_space=obs_space)
             _run_branches_to_limit(branches, chooser=chooser, max_plies=max_plies)
     else:

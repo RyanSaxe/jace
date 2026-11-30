@@ -10,11 +10,9 @@ from pathlib import Path
 
 import managym
 import pytest
-from manabot.backends.torch.policy import ActorCritic
-from manabot.env.observation import ObservationSpace
-from manabot.infra.config import ModelConfig, ObservationConfig
 from managym.recording import read_records
 
+from jace.collect.agent import build_agent
 from jace.eval import (
     EnsemblePolicyPlayer,
     PolicyPlayer,
@@ -28,20 +26,6 @@ from jace.eval import (
     random_player,
     run_forensics,
 )
-
-
-def _tiny_agent() -> tuple[ActorCritic, ObservationSpace]:
-    obs_space = ObservationSpace(ObservationConfig())
-    model_cfg = ModelConfig(
-        world="world",
-        hidden_dim=32,
-        attention_layers=1,
-        num_attention_heads=4,
-        policy_film=True,
-        value_kind="categorical_wdl",
-        value_aggregation="masked_mean",
-    )
-    return ActorCritic(obs_space, model_cfg, bucketed_shapes=True, live_tokens=False), obs_space
 
 
 def test_mirrored_match_scores_and_records_native_academy_games(tmp_path: Path) -> None:
@@ -64,8 +48,8 @@ def test_mirrored_match_scores_and_records_native_academy_games(tmp_path: Path) 
 
 
 def test_forensics_and_probe_diffs_run_on_real_games(tmp_path: Path) -> None:
-    agent_a, obs_space = _tiny_agent()
-    agent_b, _ = _tiny_agent()
+    agent_a, obs_space = build_agent(hidden_dim=32, attention_layers=1, bucketed_shapes=True, live_tokens=False)
+    agent_b, _ = build_agent(hidden_dim=32, attention_layers=1, bucketed_shapes=True, live_tokens=False)
     deals = build_deals(elemental_decks()[:2], count=1, seed=21, decklists="closed")
     games_path = tmp_path / "forensics.jsonl"
 
@@ -122,8 +106,8 @@ def test_play_match_isolates_lowercase_observation_capacity_errors_and_reraises_
 
 
 def test_ensemble_policy_player_averages_members_and_runs_in_parallel() -> None:
-    agent_a, obs_space = _tiny_agent()
-    agent_b, _ = _tiny_agent()
+    agent_a, obs_space = build_agent(hidden_dim=32, attention_layers=1, bucketed_shapes=True, live_tokens=False)
+    agent_b, _ = build_agent(hidden_dim=32, attention_layers=1, bucketed_shapes=True, live_tokens=False)
     deals = build_deals(elemental_decks()[:2], count=1, seed=41, decklists="closed")
     members = (
         PolicyPlayer(agent_a, obs_space, deterministic=True),

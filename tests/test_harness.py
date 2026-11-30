@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
-from manabot.backends.torch.checkpoint import load_checkpoint
 
 from jace.eval import (
     AdaptiveEvalConfig,
@@ -23,6 +22,7 @@ from jace.eval import (
     play_deals_parallel,
     summarize_paired_deals,
 )
+from jace.policy import load_policy
 from jace.storage.gameplay import create_run, save_policy_checkpoint
 from jace.train.harness import decide_promotion
 from jace.train.ten_decks import LabConfig, build_agent, run_ten_deck_lab
@@ -152,6 +152,6 @@ def test_init_checkpoint_warm_starts_train_ten_decks(tmp_path: Path) -> None:
     )
     child_ckpt = layout.checkpoint_path(0)
     assert child_ckpt.exists()
-    loaded = load_checkpoint(str(child_ckpt))[0]
+    loaded = load_policy(child_ckpt)[0]
     loaded_param = loaded.get_parameter(first_name)
     assert float(loaded_param.mean().item()) == pytest.approx(3.25, abs=1e-4)

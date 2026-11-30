@@ -16,13 +16,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, override
 
+import numpy as np
 import torch
 from torch import Tensor, nn
+from torch.autograd import Function
 from torch.nn import functional
 from torch.nn.utils.rnn import PackedSequence
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+
+class _GruCtx(Protocol):
+    saved_tensors: tuple[Tensor, ...]
+    sizes: tuple[int, ...]
+
+    def save_for_backward(self, *tensors: Tensor) -> None: ...
+
 
 __all__ = (
     "CardTable",
@@ -114,6 +124,84 @@ def pack_programs(program: Tensor, *, padding_idx: int = 0) -> ProgramSchedule:
     return ProgramSchedule(packed_tokens=packed_tokens, sizes=sizes, restore=restore)
 
 
+class _PackedGruRecurrence(Function):
+    @staticmethod
+    def forward(  # noqa: PLR0917 -- torch.autograd.Function.apply requires positional tensor args
+        ctx: _GruCtx,
+        projected: Tensor,
+        w_hh: Tensor,
+        b_hh: Tensor,
+        initial: Tensor,
+        prev_rows: Tensor,
+        sizes: tuple[int, ...],
+    ) -> Tensor:
+        total, width = projected.shape[0], initial.shape[1]
+        outputs = projected.new_empty((total, width))
+        reset_buf = projected.new_empty((total, width))
+        update_buf = projected.new_empty((total, width))
+        cand_buf = projected.new_empty((total, width))
+        un_buf = projected.new_empty((total, width))
+        state = initial
+        offset = 0
+        for live in sizes:
+            stop = offset + live
+            x = projected[offset:stop]
+            rec = functional.linear(state[:live], w_hh, b_hh)
+            gates = torch.sigmoid(x[:, : 2 * width] + rec[:, : 2 * width])
+            reset, update = gates[:, :width], gates[:, width:]
+            u_n = rec[:, 2 * width :]
+            cand = torch.tanh(x[:, 2 * width :] + reset * u_n)
+            state = torch.lerp(cand, state[:live], update)
+            outputs[offset:stop] = state
+            reset_buf[offset:stop] = reset
+            update_buf[offset:stop] = update
+            cand_buf[offset:stop] = cand
+            un_buf[offset:stop] = u_n
+            offset = stop
+        ctx.save_for_backward(outputs, reset_buf, update_buf, cand_buf, un_buf, prev_rows, w_hh, initial)
+        ctx.sizes = sizes
+        return outputs
+
+    @staticmethod
+    def backward(ctx: _GruCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, None, None]:
+        grad_out = grad_outputs[0]
+        outputs, reset_buf, update_buf, cand_buf, un_buf, prev_rows, w_hh, initial = ctx.saved_tensors
+        sizes = ctx.sizes
+        total, width = grad_out.shape
+        d_proj = grad_out.new_empty((total, 3 * width))
+        d_u = grad_out.new_empty((total, 3 * width))
+        all_states = torch.cat((outputs, initial), dim=0)
+        prev_states = all_states[prev_rows]
+        carry = grad_out.new_zeros((0, width))
+        offset = total
+        for live in reversed(sizes):
+            start = offset - live
+            dh = grad_out[start:offset]
+            if carry.shape[0] > 0:
+                dh = dh.clone()
+                dh[: carry.shape[0]].add_(carry)
+            r = reset_buf[start:offset]
+            z = update_buf[start:offset]
+            n = cand_buf[start:offset]
+            u_n = un_buf[start:offset]
+            s_prev = prev_states[start:offset]
+            da_n = dh * (1.0 - z) * (1.0 - n * n)
+            da_z = dh * (s_prev - n) * z * (1.0 - z)
+            da_r = da_n * u_n * r * (1.0 - r)
+            du_n = da_n * r
+            d_proj[start:offset, :width] = da_r
+            d_proj[start:offset, width : 2 * width] = da_z
+            d_proj[start:offset, 2 * width :] = da_n
+            d_u[start:offset, :width] = da_r
+            d_u[start:offset, width : 2 * width] = da_z
+            d_u[start:offset, 2 * width :] = du_n
+            carry = dh * z + d_u[start:offset] @ w_hh
+            offset = start
+        d_w_hh = d_u.T @ prev_states
+        d_b_hh = d_u.sum(dim=0)
+        return d_proj, d_w_hh, d_b_hh, carry, None, None
+
+
 def _unrolled_packed_gru(
     gru: nn.GRU,
     data: Tensor,
@@ -125,25 +213,27 @@ def _unrolled_packed_gru(
     w_hh = gru.get_parameter("weight_hh_l0")
     b_ih = gru.get_parameter("bias_ih_l0")
     b_hh = gru.get_parameter("bias_hh_l0")
-    width = gru.hidden_size
-    projected = functional.linear(data.to(dtype=w_ih.dtype), w_ih, b_ih)
-    state = projected.new_zeros(sizes[0], width) if initial is None else initial.to(dtype=projected.dtype)
-    outputs: list[Tensor] = []
-    finished: list[Tensor] = []
-    offset = 0
-    for step, live in enumerate(sizes):
-        x = projected[offset : offset + live]
-        offset += live
-        recurrent = functional.linear(state[:live], w_hh, b_hh)
-        gates = torch.sigmoid(x[:, : 2 * width] + recurrent[:, : 2 * width])
-        reset, update = gates[:, :width], gates[:, width:]
-        candidate = torch.tanh(x[:, 2 * width :] + reset * recurrent[:, 2 * width :])
-        state = torch.lerp(candidate, state[:live], update)
-        outputs.append(state)
-        next_live = sizes[step + 1] if step + 1 < len(sizes) else 0
-        if next_live < live:
-            finished.append(state[next_live:])
-    return torch.cat(outputs, dim=0), torch.cat(finished[::-1], dim=0)
+    sizes_t = tuple(int(s) for s in sizes)
+    with torch.autocast(data.device.type, enabled=False):
+        projected = functional.linear(data.to(dtype=w_ih.dtype), w_ih, b_ih)
+        init = (
+            projected.new_zeros(sizes_t[0], gru.hidden_size) if initial is None else initial.to(dtype=projected.dtype)
+        )
+        offsets = np.concatenate(([0], np.cumsum(sizes_t, dtype=np.int64)))
+        total = int(offsets[-1])
+        prev = [np.arange(sizes_t[0], dtype=np.int64) + total] + [
+            offsets[step - 1] + np.arange(sizes_t[step], dtype=np.int64) for step in range(1, len(sizes_t))
+        ]
+        following = [*sizes_t[1:], 0]
+        final = [
+            offsets[step] + np.arange(following[step], sizes_t[step], dtype=np.int64) for step in range(len(sizes_t))
+        ][::-1]
+        rows = torch.from_numpy(np.concatenate(prev + final)).to(data.device)
+        outputs = _PackedGruRecurrence.apply(projected, w_hh, b_hh, init, rows[:total], sizes_t)
+        if not isinstance(outputs, Tensor):
+            msg = "packed GRU recurrence did not return a tensor"
+            raise TypeError(msg)
+        return outputs, outputs[rows[total:]]
 
 
 def packed_gru(

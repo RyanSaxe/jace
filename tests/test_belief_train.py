@@ -79,7 +79,6 @@ def test_full_data_live_belief_stream_and_policy_aux_memory(tmp_path: Path) -> N
             minibatch_size=16,
             hidden_dim=16,
             attention_layers=1,
-            decision_memory="none",
             collect_workers=0,
             native_workers=2,
             collect_device="cpu",

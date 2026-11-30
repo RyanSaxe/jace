@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from jace.collect.agent import DecisionMemoryKind, build_agent
+from jace.collect.agent import build_agent
 from jace.collect.local import add_full_data_rl_args
 from jace.eval.players import parse_opponent_specs
 from jace.forks.audit import BatchedForkSpec, add_fork_cli_args
@@ -36,7 +36,7 @@ from jace.train.belief_stream import BeliefStreamSpec, add_belief_stream_cli_arg
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from jace.manabot_seam import ActorCritic
+    from jace.policy import PolicyNet
 
 __all__ = (
     "FullDataConfig",
@@ -85,7 +85,6 @@ class FullDataConfig:
     max_grad_norm: float = 0.267
     hidden_dim: int = 160
     attention_layers: int = 2
-    decision_memory: DecisionMemoryKind = "none"
     stream_norm: bool = False
     focus_film: bool = False
     live_tokens: bool | None = None
@@ -151,7 +150,7 @@ class PreflightReport:
 @dataclass(slots=True)
 class TrainingSession:
     layout: RunLayout
-    agent: ActorCritic
+    agent: PolicyNet
     optimizer: torch.optim.Optimizer
     pool: SnapshotPool | None
     ema_weights: EmaWeights | None
@@ -186,7 +185,7 @@ def _tensors_are_finite(state: Mapping[str, object]) -> bool:
 def _verify_snapshot_reload(
     session: TrainingSession,
     *,
-    fresh_agent: ActorCritic,
+    fresh_agent: PolicyNet,
     iteration: int,
 ) -> bool:
     snap_path = save_weight_snapshot(session.layout, iteration=iteration, agent=session.agent, ema=session.ema_weights)
@@ -208,7 +207,6 @@ def _verify_checkpoint_roundtrip(session: TrainingSession, *, cfg: FullDataConfi
     fresh_agent, _ = build_agent(
         hidden_dim=cfg.hidden_dim,
         attention_layers=cfg.attention_layers,
-        decision_memory=cfg.decision_memory,
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         bucketed_shapes=True,

@@ -1,17 +1,15 @@
 """In-process sharded collector for GPU/multi-thread native collection on full 17Lands data.
 
-Wraps `manabot`'s `open_collector` (`ShardedVectorEnv` when `native_workers` is 2 or 4)
-with rotating 17Lands deck shards, smooth nested curriculum transitions, snapshot
-opponent games, and `GameErrorPolicy` panic isolation. Keeping shard rotation and
-curriculum blending in-process lets CUDA and MPS runs use `--collect-workers 0` with the
-exact same deck coverage as `MultiProcessCollector` without spawning Python worker
-processes.
+Wraps `jace.rl.rollout.RolloutCollector` (`threads=1, 2, or 4`) with rotating 17Lands
+deck shards, smooth nested curriculum transitions, snapshot opponent games, and
+`GameErrorPolicy` panic isolation. Keeping shard rotation and curriculum blending
+in-process lets CUDA and MPS runs use `--collect-workers 0` with the exact same deck
+coverage as `MultiProcessCollector` without spawning Python worker processes.
 """
 
 from __future__ import annotations
 
 import copy
-import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Self
 
@@ -19,37 +17,27 @@ import numpy as np
 import torch
 
 from jace.collect.decks import (
+    DeckSource,
     HumanDeckCatalog,
     build_curriculum_deck_source,
     build_human_deck_source,
     needs_curriculum_refresh,
     top_card_pool,
 )
-from jace.manabot_seam import (
-    CollectionSession,
-    Collector,
-    GameAttempt,
-    GameErrorPolicy,
-    GameErrorState,
-    Match,
-    MatchConfig,
-    Reward,
-    RewardConfig,
-    RolloutBatch,
-    close_collector,
-    collect,
-    collect_pair,
-    open_collector,
-    settle,
-)
 from jace.rl.pool import PrecisionKind, SnapshotEntry, load_snapshot
+from jace.rl.rollout import (
+    GameErrorPolicy,
+    RolloutBatch,
+    RolloutCollector,
+    RolloutCollectorConfig,
+    collect_snapshot_rollout,
+)
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable
     from pathlib import Path
 
-    from jace.manabot_seam import ActorCritic, ObservationSpace, UniformDecks
+    from jace.policy import ObservationSpec, PolicyNet
 
 __all__ = (
     "LocalCollectorConfig",
@@ -57,24 +45,12 @@ __all__ = (
     "add_full_data_rl_args",
 )
 
-_MIN_CROSS_BALANCED_ENVS = 4
 _GAME_ERROR_POLICY = GameErrorPolicy(threshold=0.05, window=200, warmup=100, recover_capacity=True)
-_LOGGER = logging.getLogger(__name__)
-_collect_rollout: Callable[..., RolloutBatch] = collect
-_collect_pair_rollout: Callable[..., tuple[RolloutBatch, RolloutBatch]] = collect_pair
-_open_collector: Callable[..., Collector] = open_collector
-
-
-def _record_attempt(state: GameErrorState, attempt: GameAttempt) -> GameErrorState:
-    if attempt.outcome != "completed":
-        _LOGGER.warning("local collector isolated %s (seed=%d): %s", attempt.outcome, attempt.seed, attempt.error)
-    return settle(state, attempt, _GAME_ERROR_POLICY)
 
 
 def add_full_data_rl_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--hidden-dim", type=int, default=160)
     parser.add_argument("--attention-layers", type=int, default=2)
-    parser.add_argument("--decision-memory", choices=("none", "gru", "transformer"), default="none")
     parser.add_argument("--stream-norm", action="store_true", default=False)
     parser.add_argument("--no-stream-norm", dest="stream_norm", action="store_false")
     parser.add_argument("--focus-film", action="store_true", default=False)
@@ -131,11 +107,11 @@ class LocalCollectorConfig:
 
 
 class LocalShardedCollector:
-    """In-process `manabot` collector with rotating 17Lands shards and native Rust threads.
+    """In-process collector with rotating 17Lands shards and native Rust threads.
 
-    Combines `ShardedVectorEnv` (`native_workers=2` or `4`) with batched `collect_device`
-    inference (`cuda`, `mps`, or `cpu`), rotating 17Lands deck shards and advancing nested
-    curriculum pools on schedule without spawning separate Python worker processes.
+    Combines multi-threaded `managym.VectorEnv` (`native_workers=2` or `4`) with batched
+    `collect_device` inference (`cuda`, `mps`, or `cpu`), rotating 17Lands deck shards and
+    advancing nested curriculum pools on schedule without spawning worker processes.
     """
 
     def __init__(
@@ -143,13 +119,12 @@ class LocalShardedCollector:
         cfg: LocalCollectorConfig,
         *,
         catalog: HumanDeckCatalog,
-        obs_space: ObservationSpace,
-        template_agent: ActorCritic,
+        obs_space: ObservationSpec,
+        template_agent: PolicyNet,
     ) -> None:
         self._cfg = cfg
         self._catalog = catalog
         self._obs_space = obs_space
-        self._reward = Reward(RewardConfig())
         self._device = torch.device(cfg.collect_device)
         self._rng = np.random.default_rng(cfg.seed + 202)
         self._allowed = (
@@ -159,10 +134,10 @@ class LocalShardedCollector:
         )
         self._opponent = copy.deepcopy(template_agent).to(self._device).eval() if cfg.enable_snapshots else None
         self._deck_source = self._build_deck_source(cfg.start_update)
-        self._collector: Collector | None = self._open_self_collector(cfg.start_update)
+        self._collector: RolloutCollector | None = self._open_self_collector(cfg.start_update)
         self._closed = False
 
-    def _build_deck_source(self, update_idx: int) -> UniformDecks:
+    def _build_deck_source(self, update_idx: int) -> DeckSource:
         seed = self._cfg.seed + 7_919 * update_idx
         if self._cfg.curriculum_pools:
             return build_curriculum_deck_source(
@@ -187,66 +162,52 @@ class LocalShardedCollector:
         every = self._cfg.shard_refresh_every
         return every > 0 and (update_idx - 1) % every == 0
 
-    def _open_self_collector(self, update_idx: int) -> Collector:
+    def _open_self_collector(self, update_idx: int) -> RolloutCollector:
         seed = self._cfg.seed + 1_009 * update_idx
-        return _open_collector(
+        return RolloutCollector(
             self._obs_space,
-            Match(self._deck_source.match_config()),
-            self._reward,
-            num_envs=self._cfg.num_envs,
-            seed=seed,
-            opponent_mode="self",
-            numerics=CollectionSession(device=self._cfg.collect_device, seed=seed, precision=self._cfg.precision),
-            learning_seats="both",
-            batch_closure="complete-games",
+            RolloutCollectorConfig(
+                num_envs=self._cfg.num_envs,
+                seed=seed,
+                collect_device=self._cfg.collect_device,
+                precision=self._cfg.precision,
+                native_workers=self._cfg.native_workers,
+                games_path=self._cfg.games_path,
+                record_fraction=self._cfg.record_fraction,
+                error_policy=_GAME_ERROR_POLICY,
+                label="local collector",
+            ),
             deck_source=self._deck_source,
-            workers=self._cfg.native_workers,
-            game_errors=_GAME_ERROR_POLICY,
-            record_attempt=_record_attempt,
-            games_path=self._cfg.games_path,
-            record_fraction=self._cfg.record_fraction,
         )
 
-    def _collect_snapshot(self, agent: ActorCritic, *, entry: SnapshotEntry, update_idx: int) -> RolloutBatch:
+    def _collect_snapshot(self, agent: PolicyNet, *, entry: SnapshotEntry, update_idx: int) -> RolloutBatch:
         if self._opponent is None:
             msg = "snapshot opponent requested when enable_snapshots=False"
             raise RuntimeError(msg)
         load_snapshot(self._opponent, entry)
-        self._opponent.to(self._device)
-        self._opponent.cache_programs()
-        players = self._deck_source.players()
-        hero = players[int(self._rng.integers(0, len(players)))]
-        villain = players[int(self._rng.integers(0, len(players)))]
-        disclosure: Literal["open", "closed"] = "open" if self._deck_source.decklists == "open" else "closed"
-        match = Match(MatchConfig.from_players(hero, villain, decklists=disclosure))
-        curriculum: Literal["cross-balanced", "fixed"] = (
-            "cross-balanced" if self._cfg.num_envs % _MIN_CROSS_BALANCED_ENVS == 0 else "fixed"
-        )
-        seed = self._cfg.seed + 10_000 + update_idx
-        collector = _open_collector(
-            self._obs_space,
-            match,
-            self._reward,
+        self._opponent.to(self._device).eval()
+        snap_cfg = RolloutCollectorConfig(
             num_envs=self._cfg.num_envs,
-            seed=seed,
-            opponent_mode="learning",
-            opponent_agent=self._opponent,
-            numerics=CollectionSession(device=self._cfg.collect_device, seed=seed, precision=self._cfg.precision),
-            learning_seats="both",
-            matchup_curriculum=curriculum,
-            batch_closure="complete-games",
-            workers=self._cfg.native_workers,
-            game_errors=_GAME_ERROR_POLICY,
-            record_attempt=_record_attempt,
+            seed=self._cfg.seed + 10_000 + update_idx,
+            collect_device=self._cfg.collect_device,
+            precision=self._cfg.precision,
+            native_workers=self._cfg.native_workers,
+            error_policy=_GAME_ERROR_POLICY,
+            label="local snapshot collector",
         )
-        try:
-            return _collect_pair_rollout(collector, agent, self._cfg.steps_per_env)[0]
-        finally:
-            close_collector(collector)
+        return collect_snapshot_rollout(
+            agent,
+            self._opponent,
+            obs_spec=self._obs_space,
+            deck_source=self._deck_source,
+            cfg=snap_cfg,
+            steps_per_env=self._cfg.steps_per_env,
+            rng=self._rng,
+        )
 
     def collect(
         self,
-        agent: ActorCritic,
+        agent: PolicyNet,
         *,
         opponent_entry: SnapshotEntry | None,
         update_idx: int,
@@ -255,22 +216,20 @@ class LocalShardedCollector:
             msg = "LocalShardedCollector is closed"
             raise RuntimeError(msg)
         if self._needs_refresh(update_idx):
-            close_collector(self._collector)
+            self._collector.close()
             self._deck_source = self._build_deck_source(update_idx)
             self._collector = self._open_self_collector(update_idx)
-        agent.to(self._device)
-        agent.eval()
-        agent.cache_programs()
+        agent.to(self._device).eval()
         if opponent_entry is not None:
             return self._collect_snapshot(agent, entry=opponent_entry, update_idx=update_idx)
-        return _collect_rollout(self._collector, agent, self._cfg.steps_per_env)
+        return self._collector.collect(agent, steps_per_env=self._cfg.steps_per_env)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         if self._collector is not None:
-            close_collector(self._collector)
+            self._collector.close()
             self._collector = None
 
     def __enter__(self) -> Self:

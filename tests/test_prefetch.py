@@ -15,11 +15,10 @@ import time
 import numpy as np
 import pytest
 import torch
-from manabot.training.decks import UniformDecks
 from torch import nn
 
 from jace.collect.agent import build_agent
-from jace.collect.decks import elemental_decks
+from jace.collect.decks import DeckSource, elemental_decks
 from jace.rl import (
     SnapshotEntry,
     SnapshotPool,
@@ -107,7 +106,7 @@ def test_train_self_play_with_sharded_native_workers_and_async_collect() -> None
     agent, obs_space = build_agent(hidden_dim=16, attention_layers=1)
     optimizer = torch.optim.Adam(agent.parameters(), lr=1e-3)
     named = elemental_decks()
-    deck_source = UniformDecks(
+    deck_source = DeckSource(
         decks=tuple(deck for _, deck in named[:2]),
         decklists="closed",
         sampling="uniform-independent-v1",

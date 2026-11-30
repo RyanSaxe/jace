@@ -13,7 +13,6 @@ and `paired_score_metrics` for flat metric logging.
 from __future__ import annotations
 
 import copy
-import logging
 import math
 import multiprocessing as mp
 import tempfile
@@ -27,14 +26,14 @@ import torch
 
 from jace.eval.deals import Deal, build_deals, elemental_decks, play_match
 from jace.eval.players import PlayerHandle, PlayerSpec, open_player
-from jace.manabot_seam import save_checkpoint
+from jace.policy import save_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     import managym
 
-    from jace.manabot_seam import ActorCritic, ObservationSpace
+    from jace.policy import ObservationSpec, PolicyNet
 
 __all__ = (
     "AdaptiveEvalConfig",
@@ -198,7 +197,6 @@ def _eval_worker(
     args: tuple[PlayerSpec, PlayerSpec, list[tuple[int, Deal]], int, bool, int],
 ) -> list[PairedDealResult]:
     spec_a, spec_b, indexed_deals, seed, deterministic, max_actions = args
-    logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.set_num_threads(1)
     results: list[PairedDealResult] = []
     with ExitStack() as stack:
@@ -395,9 +393,9 @@ def play_adaptive_parallel(
 
 
 def evaluate_agent_parallel(
-    agent: ActorCritic,
+    agent: PolicyNet,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     opponent: PlayerSpec = "heuristic",
     deals: Sequence[Deal],
     num_workers: int = 8,
@@ -407,7 +405,7 @@ def evaluate_agent_parallel(
     cpu_copy = copy.deepcopy(agent).to("cpu").eval()
     with tempfile.TemporaryDirectory(prefix="jace-live-eval-") as tmp_dir:
         ckpt_path = Path(tmp_dir) / "live.safetensors"
-        save_checkpoint(cpu_copy, obs_space, ckpt_path, player_configs=None)
+        save_policy(cpu_copy, obs_space, path=ckpt_path)
         return summarize_paired_deals(
             play_deals_parallel(
                 ckpt_path,
@@ -421,9 +419,9 @@ def evaluate_agent_parallel(
 
 
 def evaluate_ensemble_parallel(
-    agents: Sequence[ActorCritic],
+    agents: Sequence[PolicyNet],
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     opponent: PlayerSpec = "heuristic",
     deals: Sequence[Deal],
     num_workers: int = 8,
@@ -438,7 +436,7 @@ def evaluate_ensemble_parallel(
         paths: list[Path] = []
         for idx, agent in enumerate(agents):
             ckpt_path = tmp_root / f"member-{idx}.safetensors"
-            save_checkpoint(copy.deepcopy(agent).to("cpu").eval(), obs_space, ckpt_path, player_configs=None)
+            save_policy(copy.deepcopy(agent).to("cpu").eval(), obs_space, path=ckpt_path)
             paths.append(ckpt_path)
         return summarize_paired_deals(
             play_deals_parallel(

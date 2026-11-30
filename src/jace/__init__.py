@@ -1,10 +1,10 @@
 """Learn to draft, build decks, and play Magic: The Gathering Limited by self-play.
 
-The package separates pure RL algorithms (`jace.rl`), rollout collection (`jace.collect`),
-evaluation and decision forensics (`jace.eval`), counterfactual forks (`jace.forks`),
-run storage (`jace.storage`), gameplay training CLIs (`jace.train`), and leaf data/card
-modules (`jace.data`, `jace.cards`, `jace.modules`, `jace.manabot_seam`) behind import
-boundaries enforced by pre-commit and CI.
+The package separates pure RL algorithms (`jace.rl`), policy networks (`jace.policy`),
+rollout collection (`jace.collect`), evaluation and decision forensics (`jace.eval`),
+counterfactual forks (`jace.forks`), run storage (`jace.storage`), gameplay training CLIs
+(`jace.train`), and leaf data/card modules (`jace.data`, `jace.cards`, `jace.modules`)
+behind import boundaries enforced by pre-commit and CI.
 Nothing is exported from the package root so callers import the subpackage they need directly.
 """
 

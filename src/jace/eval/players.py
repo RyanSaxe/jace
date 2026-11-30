@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Protocol
 import managym
 
 from jace.eval.deals import EnsemblePolicyPlayer, PolicyPlayer
-from jace.manabot_seam import load_checkpoint
+from jace.policy import load_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -284,17 +284,17 @@ def resolve_player_spec(spec: str, *, runs_dir: Path | None = None) -> PlayerSpe
 
 @contextmanager
 def _open_checkpoint(path: Path, *, seed: int, deterministic: bool) -> Generator[PlayerHandle]:
-    policy = load_checkpoint(str(path))[0].eval()
-    with PolicyPlayer(policy, policy.observation_space, seed=seed, deterministic=deterministic) as player:
+    policy, obs_spec = load_policy(path, bucketed_shapes=True)
+    with PolicyPlayer(policy.eval(), obs_spec, seed=seed, deterministic=deterministic) as player:
         yield _PolicyPlayerHandle(player, label=path.stem)
 
 
 @contextmanager
 def _open_ensemble(paths: tuple[Path, ...], *, seed: int, deterministic: bool) -> Generator[PlayerHandle]:
     members = [
-        PolicyPlayer(policy, policy.observation_space, seed=seed + idx, deterministic=deterministic)
+        PolicyPlayer(policy.eval(), obs_spec, seed=seed + idx, deterministic=deterministic)
         for idx, path in enumerate(paths)
-        for policy in (load_checkpoint(str(path))[0].eval(),)
+        for policy, obs_spec in (load_policy(path, bucketed_shapes=True),)
     ]
     label = "+".join(path.stem for path in paths)
     with EnsemblePolicyPlayer(members, seed=seed, deterministic=deterministic) as ensemble:

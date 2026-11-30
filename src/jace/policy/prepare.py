@@ -1,7 +1,8 @@
-"""Host-side preparation from native `managym.ObservationBatch` to `PreparedBatch`.
+"""Host-side preparation, row sizing, and magnet distributions on `managym.ObservationBatch`.
 
 Reads `managym.ObservationBatch.tables()` via `_csr.py`, builds object features,
-fact/shared-effect/continuation/action routes, and converts arrays cleanly to
+fact/shared-effect/continuation/action routes, computes row sizes and reference
+magnet distributions directly from CSR buffers, and converts arrays cleanly to
 CPU, MPS, or CUDA tensors.
 """
 
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 
 import managym
 import numpy as np
+from managym.enums import ActionEnum
 
 from jace.policy._batch import EffectRoutes, FactPrograms, FactRoutes, PreparedBatch, move_to_device
 from jace.policy._csr import NativeSpans, bucket_power_of_two, extract_spans, object_slots
@@ -41,7 +43,9 @@ __all__ = (
     "PreparedBatch",
     "encode_observations",
     "move_to_device",
+    "observation_row_sizes",
     "prepare_batch",
+    "reference_distribution",
 )
 
 type Array = np.ndarray
@@ -487,3 +491,71 @@ def prepare_batch(
         live_index=live_idx,
         live_offsets=live_off,
     )
+
+
+_ACTION_TYPE_FIELDS = tuple(
+    name for name, _dt, idx in ObservationSpec().layout.csr_fields["actions"] if idx < len(ActionEnum)
+)
+_ROW_SIZE_TABLES = (
+    "agent_cards",
+    "opponent_cards",
+    "agent_permanents",
+    "opponent_permanents",
+    "stack",
+    "relations",
+    "facts",
+    "effects",
+    "actions",
+)
+
+
+def observation_row_sizes(batch: managym.ObservationBatch) -> Array:
+    tables = batch.tables()
+    sizes = np.zeros(batch.batch_size, dtype=np.int64)
+    for key in _ROW_SIZE_TABLES:
+        if key not in tables:
+            continue
+        two_seat, offsets_buf, _ = tables[key]
+        offsets = np.frombuffer(offsets_buf, dtype=np.int32)
+        if two_seat:
+            sizes += offsets[2::2] - offsets[:-1:2]
+        else:
+            sizes += offsets[1:] - offsets[:-1]
+    return sizes
+
+
+def reference_distribution(
+    batch: managym.ObservationBatch,
+    kind: Literal["uniform", "action_type_uniform"] = "action_type_uniform",
+    *,
+    width: int | None = None,
+) -> Array:
+    if kind not in {"uniform", "action_type_uniform"}:
+        msg = f"unknown reference distribution kind: {kind!r}"
+        raise ValueError(msg)
+    _, offsets_buf, records_buf = batch.tables()["actions"]
+    offsets = np.frombuffer(offsets_buf, dtype=np.int32)
+    counts = offsets[1:] - offsets[:-1]
+    if np.any(counts <= 0):
+        msg = "reference_distribution requires at least one legal action per row"
+        raise ValueError(msg)
+    out_width = int(counts.max()) if width is None else width
+    n_batch = batch.batch_size
+    out = np.zeros((n_batch, out_width), dtype=np.float32)
+    if kind == "uniform":
+        slots = np.arange(out_width, dtype=np.int32)[None, :] < counts[:, None]
+        out[slots] = np.repeat(1.0 / counts.astype(np.float32), counts)
+        return out
+    schema = np.dtype([(str(name), str(dt)) for name, dt, _ in ObservationSpec().layout.csr_fields["actions"]])
+    recs = np.frombuffer(records_buf, dtype=schema)
+    n_types = len(_ACTION_TYPE_FIELDS)
+    type_mat = np.column_stack([recs[name] for name in _ACTION_TYPE_FIELDS])
+    act_types = type_mat.argmax(axis=1)
+    row_ids = np.repeat(np.arange(n_batch, dtype=np.int64), counts)
+    slot_ids = np.arange(len(recs), dtype=np.int64) - np.repeat(offsets[:-1].astype(np.int64), counts)
+    flat_bins = row_ids * n_types + act_types
+    type_counts = np.bincount(flat_bins, minlength=n_batch * n_types).reshape(n_batch, n_types)
+    distinct_types = (type_counts > 0).sum(axis=1).astype(np.float32)
+    weights = 1.0 / (distinct_types[row_ids] * type_counts[row_ids, act_types].astype(np.float32))
+    out[row_ids, slot_ids] = weights
+    return out

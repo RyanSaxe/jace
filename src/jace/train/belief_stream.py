@@ -40,7 +40,7 @@ from jace.belief import (
 from jace.forks.batch import _safe_encode_one, engine_error_types
 from jace.forks.collect import concat_observation_batches
 from jace.forks.search import extract_public_belief_inputs
-from jace.manabot_seam import on_device
+from jace.policy import move_to_device
 from jace.storage.gameplay import RunLayout, append_metric
 from jace.train._belief_data import BeliefDataset, collect_belief_dataset, deck_count_vector
 from jace.train.belief import (
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from jace.collect.decks import HumanDeckCatalog
-    from jace.manabot_seam import ActorCritic, ObservationSpace, Prepared
+    from jace.policy import ObservationSpec, PolicyNet, PreparedBatch
     from jace.rl.loop import AuxLossFn, PrepareAuxFn
 
 __all__ = (
@@ -147,7 +147,7 @@ def compose_prepare_aux(first: PrepareAuxFn | None, second: PrepareAuxFn | None)
     if first is None or second is None:
         return second if first is None else first
 
-    def _combined(agent: ActorCritic, update_idx: int) -> AuxLossFn | None:
+    def _combined(agent: PolicyNet, update_idx: int) -> AuxLossFn | None:
         fn_a = first(agent, update_idx)
         fn_b = second(agent, update_idx)
         if fn_a is None or fn_b is None:
@@ -248,7 +248,7 @@ def _step_replay_samples(
     deck_vecs: tuple[Tensor, Tensor],
     sample_stride: int,
     capture_obs: bool,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
 ) -> list[_SampledStep]:
     buffers = (BeliefHistoryBuffer(len(card_names)), BeliefHistoryBuffer(len(card_names)))
     sampled: list[_SampledStep] = []
@@ -280,8 +280,8 @@ class BeliefStreamTrainer:
         spec: BeliefStreamSpec,
         *,
         catalog: HumanDeckCatalog,
-        obs_space: ObservationSpace,
-        agent: ActorCritic,
+        obs_space: ObservationSpec,
+        agent: PolicyNet,
         layout: RunLayout,
         device: str,
         seed: int = 1,
@@ -321,13 +321,12 @@ class BeliefStreamTrainer:
 
         self.policy_aux_head: PolicyBeliefAuxHead | None = None
         self._aux_opt: torch.optim.Optimizer | None = None
-        self._aux_uses_decision_memory = agent.decision_memory is not None
         if spec.policy_aux_weight > 0.0:
-            if agent.decision_memory is None and agent.policy_film is None:
-                msg = "--belief-aux-weight > 0 requires policy_film or decision_memory on ActorCritic"
+            if agent.policy_film is None:
+                msg = "--belief-aux-weight > 0 requires policy_film on PolicyNet"
                 raise ValueError(msg)
             self.policy_aux_head = PolicyBeliefAuxHead(
-                memory_dim=agent.config.hidden_dim,
+                memory_dim=agent.policy_spec.hidden_dim,
                 embedding=build_program_card_encoder(catalog.card_names),
                 hidden_dim=spec.hidden_dim,
             ).to(self._device)
@@ -410,7 +409,7 @@ class BeliefStreamTrainer:
             deck_count_vector(decks[0], name_to_idx=self._name_to_idx),
             deck_count_vector(decks[1], name_to_idx=self._name_to_idx),
         )
-        env = managym.Env(seed=seed, skip_trivial=True, decision_memory=capture_obs and self._aux_uses_decision_memory)
+        env = managym.Env(seed=seed, skip_trivial=True)
         try:
             obs, _ = env.reset(managym.GameSetup(players=configs, decklists="closed"))
             sampled = _step_replay_samples(
@@ -506,7 +505,7 @@ class BeliefStreamTrainer:
             v0_losses.append(float(v_loss.item()) * 0.5)
         return sum(v0_losses) / len(v0_losses)
 
-    def prepare_policy_belief_aux(self, agent: ActorCritic, update_idx: int) -> AuxLossFn | None:
+    def prepare_policy_belief_aux(self, agent: PolicyNet, update_idx: int) -> AuxLossFn | None:
         if self.policy_aux_head is None or self._aux_opt is None:
             return None
         self.ingest_recorded_games()
@@ -516,7 +515,7 @@ class BeliefStreamTrainer:
         aux_list = list(self._aux_rows)
         picked = self._rng.sample(aux_list, k=min(self.spec.policy_aux_batch_size, len(aux_list)))
         batch_obs = concat_observation_batches([r.encoded_obs for r in picked])
-        prepared = on_device(agent.prepare(batch_obs), self._device)
+        prepared = move_to_device(agent.prepare(batch_obs), self._device)
         deck_p = torch.stack([r.deck_prior for r in picked]).to(self._device)
         rev = torch.stack([r.revealed for r in picked]).to(self._device)
         h_sz = torch.tensor([r.hand_size for r in picked], dtype=torch.int64, device=self._device)
@@ -602,11 +601,9 @@ class BeliefStreamTrainer:
         return summary
 
 
-def _extract_policy_belief_features(agent: ActorCritic, prepared: Prepared[Tensor]) -> Tensor:
-    if agent.decision_memory is not None:
-        return agent.encode_decision_memory(prepared)
+def _extract_policy_belief_features(agent: PolicyNet, prepared: PreparedBatch[Tensor]) -> Tensor:
     if agent.policy_film is None:
-        msg = "ActorCritic must expose decision_memory or policy_film for policy belief auxiliary loss"
+        msg = "PolicyNet must expose policy_film for policy belief auxiliary loss"
         raise RuntimeError(msg)
     captured: list[Tensor] = []
 
@@ -629,8 +626,8 @@ def open_belief_stream_trainer(
     spec: BeliefStreamSpec,
     *,
     catalog: HumanDeckCatalog,
-    obs_space: ObservationSpace,
-    agent: ActorCritic,
+    obs_space: ObservationSpec,
+    agent: PolicyNet,
     layout: RunLayout,
     device: str,
     seed: int,

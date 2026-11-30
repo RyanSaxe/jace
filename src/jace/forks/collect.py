@@ -12,7 +12,6 @@ learned-judge bias), and updates the policy with bounded pairwise regularized cr
 from __future__ import annotations
 
 import functools
-import logging
 import multiprocessing as mp
 import random
 import time
@@ -25,14 +24,14 @@ from managym.enums import ActionSpaceEnum
 
 from jace.collect.decks import elemental_decks
 from jace.eval.deals import Deal, build_deals
-from jace.manabot_seam import (
-    ActorCritic,
-    ModelConfig,
-    ObservationConfig,
-    ObservationSpace,
-    PolicyInference,
+from jace.policy import (
+    ObservationSpec,
+    PolicyNet,
+    PolicyScope,
+    PolicySpec,
+    encode_observations,
     evaluate_observation,
-    on_device,
+    move_to_device,
 )
 from jace.rl.losses import fork_pairwise_loss, policy_log_probs
 
@@ -57,8 +56,8 @@ _MIN_BRANCH_ACTIONS = 2
 
 @dataclass(slots=True)
 class _WorkerState:
-    agent: ActorCritic | None = None
-    obs_space: ObservationSpace | None = None
+    agent: PolicyNet | None = None
+    obs_space: ObservationSpec | None = None
     decks: list[tuple[str, managym.Deck]] | None = None
 
 
@@ -108,21 +107,15 @@ class ForkStats:
 
 
 def _init_fork_worker(hidden_dim: int, attention_layers: int) -> None:
-    logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.set_num_threads(1)
-    obs_space = ObservationSpace(
-        ObservationConfig(policy_input_version=11, max_cards_per_player=80, max_permanents_per_player=64)
-    )
-    model_cfg = ModelConfig(
-        world="world",
+    obs_space = ObservationSpec(max_cards_per_player=80, max_permanents_per_player=64)
+    policy_spec = PolicySpec(
         hidden_dim=hidden_dim,
         attention_layers=attention_layers,
         num_attention_heads=4,
         policy_film=True,
-        value_kind="categorical_wdl",
-        value_aggregation="masked_mean",
     )
-    _WORKER.agent = ActorCritic(obs_space, model_cfg, bucketed_shapes=True, live_tokens=False)
+    _WORKER.agent = PolicyNet(obs_space, policy_spec, bucketed_shapes=True, live_tokens=False)
     _WORKER.obs_space = obs_space
     _WORKER.decks = elemental_decks()
 
@@ -147,12 +140,12 @@ def concat_observation_batches(batches: Sequence[managym.ObservationBatch]) -> m
 
 
 def _batched_probs(
-    scope: PolicyInference,
+    scope: PolicyScope,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     observations: Sequence[managym.Observation],
 ) -> list[tuple[float, ...]]:
-    max_actions = obs_space.config.max_actions
+    max_actions = obs_space.max_actions
     batch_indices: list[int] = []
     eligible_obs: list[managym.Observation] = []
     counts: list[int] = []
@@ -165,13 +158,13 @@ def _batched_probs(
             eligible_obs.append(obs)
             counts.append(count)
         else:
-            probs, _ = evaluate_observation(scope, obs_space, obs)
+            probs, _ = evaluate_observation(scope, obs, obs_spec=obs_space)
             results[idx] = probs
 
     if eligible_obs:
-        encoded = managym.encode_observation_batch(eligible_obs, obs_space.layout, obs_space.config.action_overflow)
+        encoded = encode_observations(eligible_obs, obs_space)
         with torch.no_grad():
-            logits, _ = scope.agent(scope.prepare(encoded))
+            logits, _ = scope.net(scope.prepare(encoded))
             probs_t = torch.softmax(logits, dim=-1).cpu()
         for row_idx, out_idx in enumerate(batch_indices):
             results[out_idx] = tuple(probs_t[row_idx, : counts[row_idx]].tolist())
@@ -233,8 +226,8 @@ def _rollout_paired_branches(
     *,
     hero_idx: int,
     action_pair: tuple[int, int],
-    scope: PolicyInference,
-    obs_space: ObservationSpace,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
     playouts_per_action: int,
     base_seed: int,
     max_steps: int,
@@ -272,8 +265,8 @@ def _fork_decision(
     *,
     probs: Sequence[float],
     kind: str,
-    scope: PolicyInference,
-    obs_space: ObservationSpace,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
     config: ForkConfig,
     base_seed: int,
 ) -> ForkExample | None:
@@ -281,7 +274,7 @@ def _fork_decision(
     if hero_idx is None:
         return None
     a0, a1 = _top_two_actions(probs)
-    encoded = managym.encode_observation_batch([obs], obs_space.layout, obs_space.config.action_overflow)
+    encoded = encode_observations([obs], obs_space)
     q0, q1, valid_pairs = _rollout_paired_branches(
         env,
         hero_idx=int(hero_idx),
@@ -309,8 +302,8 @@ def _fork_decision(
 def _collect_from_deal(
     deal: Deal,
     *,
-    scope: PolicyInference,
-    obs_space: ObservationSpace,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
     remaining: int,
     allowed: frozenset[str] | None,
     config: ForkConfig,
@@ -323,11 +316,9 @@ def _collect_from_deal(
     for step_idx in range(config.max_steps):
         if env.is_game_over() or len(collected) >= remaining:
             break
-        probs, _ = evaluate_observation(scope, obs_space, obs)
+        probs, _ = evaluate_observation(scope, obs, obs_spec=obs_space)
         kind = _ACTION_SPACE_NAMES.get(int(obs.action_space.action_space_type), "unknown")
-        eligible = _MIN_BRANCH_ACTIONS <= len(probs) <= obs_space.config.max_actions and (
-            allowed is None or kind in allowed
-        )
+        eligible = _MIN_BRANCH_ACTIONS <= len(probs) <= obs_space.max_actions and (allowed is None or kind in allowed)
         if eligible and rng.random() < config.sample_prob:
             example = _fork_decision(
                 env,
@@ -361,7 +352,7 @@ def _fork_worker_task(args: tuple[dict[str, np.ndarray], int, ForkConfig, int]) 
     deals = build_deals(decks, count=max(target_forks * 6, 24), seed=seed, decklists="closed")
     allowed = None if config.decision_kinds is None else frozenset(config.decision_kinds)
     examples: list[ForkExample] = []
-    with agent.inference_scope() as scope:
+    with PolicyScope(agent) as scope:
         for deal_idx, deal in enumerate(deals):
             if len(examples) >= target_forks:
                 break
@@ -409,7 +400,7 @@ class ForkCollectorPool:
             self._pool.join()
             self._pool = None
 
-    def collect(self, agent: ActorCritic, *, config: ForkConfig, seed: int) -> list[ForkExample]:
+    def collect(self, agent: PolicyNet, *, config: ForkConfig, seed: int) -> list[ForkExample]:
         if self._pool is None:
             msg = "ForkCollectorPool must be entered as a context manager before collect()"
             raise RuntimeError(msg)
@@ -426,7 +417,7 @@ class ForkCollectorPool:
         return [item for part in parts for item in part]
 
     def prepare_joint_aux(
-        self, agent: ActorCritic, *, config: ForkConfig, device: torch.device, seed: int
+        self, agent: PolicyNet, *, config: ForkConfig, device: torch.device, seed: int
     ) -> tuple[Callable[[], torch.Tensor | None] | None, ForkStats]:
         t0 = time.perf_counter()
         examples = self.collect(agent, config=config, seed=seed)
@@ -440,7 +431,7 @@ def _legal_mask_from_counts(counts: Sequence[int], *, width: int, device: torch.
 
 
 def build_fork_aux_loss(
-    agent: ActorCritic,
+    agent: PolicyNet,
     *,
     examples: Sequence[ForkExample],
     config: ForkConfig,
@@ -473,7 +464,7 @@ def build_fork_aux_loss(
     counts = [item.num_actions for item in decisive]
 
     agent.to(device)
-    prepared = on_device(agent.prepare(batch_obs), device)
+    prepared = move_to_device(agent.prepare(batch_obs), device)
     agent.eval()
     with torch.no_grad():
         old_logits, _ = agent.forward_distribution(prepared)

@@ -16,7 +16,6 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import managym
 
@@ -45,10 +44,7 @@ from jace.eval._puzzles_core import (
     summarize_puzzle_scores,
     verify_puzzle_candidate,
 )
-from jace.manabot_seam import evaluate_observation, load_checkpoint
-
-if TYPE_CHECKING:
-    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
+from jace.policy import ObservationSpec, PolicyNet, PolicyScope, evaluate_observation, load_policy
 
 __all__ = (
     "PUZZLE_DEFAULT_PLAYOUTS",
@@ -179,11 +175,11 @@ def _hero_win_prob(obs: managym.Observation, *, raw_val: float, hero_seat: int) 
 
 @dataclass(frozen=True, slots=True)
 class _MineContext:
-    agent_a: ActorCritic
-    scope_a: PolicyInference
-    obs_space_a: ObservationSpace
-    scope_b: PolicyInference | None
-    obs_space_b: ObservationSpace | None
+    agent_a: PolicyNet
+    scope_a: PolicyScope
+    obs_space_a: ObservationSpec
+    scope_b: PolicyScope | None
+    obs_space_b: ObservationSpec | None
     sources: frozenset[str]
     ns: argparse.Namespace
 
@@ -210,7 +206,7 @@ def _detect_policy_candidate(
     if "policy" not in ctx.sources or ctx.scope_b is None or ctx.obs_space_b is None:
         return None
     ranked = sorted(range(len(probs_a)), key=probs_a.__getitem__, reverse=True)
-    probs_b, _ = evaluate_observation(ctx.scope_b, ctx.obs_space_b, obs)
+    probs_b, _ = evaluate_observation(ctx.scope_b, obs, obs_spec=ctx.obs_space_b)
     tv = 0.5 * sum(abs(p - q) for p, q in zip(probs_a, probs_b, strict=False))
     top_b = max(range(len(probs_b)), key=probs_b.__getitem__)
     if tv > _POLICY_DISAGREEMENT_TV and top_b != ranked[0]:
@@ -299,7 +295,7 @@ def _process_hero_step(
     budget_left: int,
     lost: bool,
 ) -> tuple[int, int, _PrevHeroStep | None]:
-    probs_a, raw_a = evaluate_observation(ctx.scope_a, ctx.obs_space_a, obs)
+    probs_a, raw_a = evaluate_observation(ctx.scope_a, obs, obs_spec=ctx.obs_space_a)
     root_v = _hero_win_prob(obs, raw_val=float(raw_a), hero_seat=replay.hero_seat)
     checked, admitted = 0, 0
     swing_hit = _detect_swing_candidate(prev_hero, ctx=ctx, root_v=root_v, lost_game=lost)
@@ -374,8 +370,8 @@ def _mine_and_store_game(
 
 def _run_mine_cli(ns: argparse.Namespace) -> int:
     sources = frozenset(part.strip().lower() for part in str(ns.sources).split(",") if part.strip())
-    agent_a, obs_space_a = load_checkpoint(str(ns.checkpoint))
-    agent_b, obs_space_b = load_checkpoint(str(ns.alt_checkpoint)) if ns.alt_checkpoint else (None, None)
+    agent_a, obs_space_a = load_policy(ns.checkpoint, bucketed_shapes=True)
+    agent_b, obs_space_b = load_policy(ns.alt_checkpoint, bucketed_shapes=True) if ns.alt_checkpoint else (None, None)
     files = sorted(ns.runs_dir.glob("*/*/games/eval-iter-*.jsonl"))
     if ns.run_id:
         files = [
@@ -385,8 +381,8 @@ def _run_mine_cli(ns: argparse.Namespace) -> int:
         ]
     checked_total, admitted_total = 0, 0
     with ExitStack() as stack:
-        scope_a = stack.enter_context(agent_a.inference_scope())
-        scope_b = stack.enter_context(agent_b.inference_scope()) if agent_b is not None else None
+        scope_a = stack.enter_context(PolicyScope(agent_a))
+        scope_b = stack.enter_context(PolicyScope(agent_b)) if agent_b is not None else None
         ctx = _MineContext(agent_a, scope_a, obs_space_a, scope_b, obs_space_b, sources, ns)
         for jsonl_path in files:
             if admitted_total >= ns.max_puzzles:
@@ -408,9 +404,9 @@ def _run_mine_cli(ns: argparse.Namespace) -> int:
 
 def _run_score_cli(ns: argparse.Namespace) -> int:
     puzzles = load_puzzles(ns.runs_dir, ns.format_id)
-    agent, obs_space = load_checkpoint(str(ns.checkpoint))
+    agent, obs_space = load_policy(ns.checkpoint, bucketed_shapes=True)
     cache: dict[tuple[str, int], list[_RecordedReplay]] = {}
-    with agent.inference_scope() as scope:
+    with PolicyScope(agent) as scope:
 
         def _eval_puzzle(puzzle: PuzzleRecord) -> tuple[Sequence[float], float]:
             key = (puzzle.run_id, puzzle.iteration)
@@ -426,7 +422,7 @@ def _run_score_cli(ns: argparse.Namespace) -> int:
                 obs, _, done, truncated, _ = env.step(action)
                 if done or truncated:
                     break
-            probs, raw_val = evaluate_observation(scope, obs_space, obs)
+            probs, raw_val = evaluate_observation(scope, obs, obs_spec=obs_space)
             return probs, _hero_win_prob(obs, raw_val=float(raw_val), hero_seat=puzzle.hero_seat)
 
         rows = score_puzzles(puzzles, eval_fn=_eval_puzzle)

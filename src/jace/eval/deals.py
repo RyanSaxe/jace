@@ -12,7 +12,7 @@ import math
 import random
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, Self, runtime_checkable
 
@@ -22,7 +22,7 @@ from managym.disclosure import DecklistDisclosure
 from managym.recording import ScalarCapture
 
 from jace.collect.decks import HumanDeckCatalog, elemental_decks, sample_human_decks
-from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference, evaluate_observation
+from jace.policy import ObservationSpec, PolicyNet, PolicyScope, encode_observations, evaluate_observation
 
 __all__ = (
     "Deal",
@@ -125,8 +125,8 @@ class PolicyPlayer:
 
     def __init__(
         self,
-        agent: ActorCritic,
-        obs_space: ObservationSpace,
+        agent: PolicyNet,
+        obs_space: ObservationSpec,
         *,
         seed: int = 0,
         deterministic: bool = False,
@@ -135,11 +135,11 @@ class PolicyPlayer:
         self._obs_space = obs_space
         self._rng = random.Random(seed)
         self._deterministic = deterministic
-        self._scope: PolicyInference | None = None
+        self._scope: PolicyScope | None = None
 
     def __enter__(self) -> Self:
         self._agent.eval()
-        self._scope = self._agent.inference_scope()
+        self._scope = PolicyScope(self._agent)
         self._scope.__enter__()
         return self
 
@@ -150,13 +150,13 @@ class PolicyPlayer:
 
     @property
     def needs_decision_memory(self) -> bool:
-        return self._obs_space.config.max_decision_records > 0
+        return self._obs_space.max_decision_records > 0
 
     def evaluate(self, obs: managym.Observation) -> tuple[int, tuple[float, ...], float]:
         if self._scope is None:
             msg = "PolicyPlayer must be entered as a context manager before evaluation"
             raise RuntimeError(msg)
-        probs, value = evaluate_observation(self._scope, self._obs_space, obs)
+        probs, value = evaluate_observation(self._scope, obs, obs_spec=self._obs_space)
         if self._deterministic:
             action = max(range(len(probs)), key=probs.__getitem__)
         else:
@@ -167,15 +167,11 @@ class PolicyPlayer:
         if self._scope is None:
             msg = "PolicyPlayer must be entered as a context manager before evaluation"
             raise RuntimeError(msg)
-        if not self._obs_space.one_token:
-            return None
         count = len(obs.action_space.actions)
-        space = self._obs_space
-        if count > space.config.max_actions:
-            space = ObservationSpace(space.config.model_copy(update={"max_actions": count}))
-        batch = managym.encode_observation_batch([obs], space.layout, space.config.action_overflow)
+        space = replace(self._obs_space, max_actions=count) if count > self._obs_space.max_actions else self._obs_space
+        batch = encode_observations([obs], space)
         with torch.no_grad():
-            _, value_out = self._scope.agent.forward_distribution(self._scope.prepare(batch))
+            _, value_out = self._scope.net.forward_distribution(self._scope.prepare(batch))
         if value_out.shape[-1] != _WDL_CLASSES:
             return None
         row = torch.softmax(value_out, dim=-1)[0].cpu().tolist()

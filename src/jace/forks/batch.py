@@ -12,7 +12,6 @@ and root/branch harvesting primitives) for `jace.forks.search`, `arena`, and `au
 
 from __future__ import annotations
 
-import logging
 import multiprocessing as mp
 import random
 from dataclasses import dataclass
@@ -22,11 +21,11 @@ import managym
 import torch
 from managym.enums import ActionSpaceEnum
 
-from jace.collect.agent import DecisionMemoryKind, build_agent
+from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.deals import Deal, build_deals, build_human_deals
 from jace.forks.collect import ForkExample, concat_observation_batches
-from jace.manabot_seam import evaluate_observation
+from jace.policy import ObservationSpec, PolicyNet, PolicyScope, encode_observations, evaluate_observation
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,8 +33,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import numpy as np
-
-    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
 
 __all__ = (
     "ActiveBranch",
@@ -61,8 +58,8 @@ _MIN_BRANCH_ACTIONS = 2
 
 @dataclass(slots=True)
 class _BatchWorkerState:
-    agent: ActorCritic | None = None
-    obs_space: ObservationSpace | None = None
+    agent: PolicyNet | None = None
+    obs_space: ObservationSpec | None = None
     decks: list[tuple[str, managym.Deck]] | None = None
     human_decks_path: Path | None = None
 
@@ -128,14 +125,12 @@ class ActiveBranch:
     sampled_obs: list[tuple[managym.ObservationBatch, int]] | None = None
 
 
-def _init_batch_worker(init_spec: tuple[int, int, DecisionMemoryKind, Path | None, bool, bool]) -> None:
-    hidden_dim, attention_layers, decision_memory, human_decks_path, stream_norm, focus_film = init_spec
-    logging.getLogger("manabot").setLevel(logging.WARNING)
+def _init_batch_worker(init_spec: tuple[int, int, Path | None, bool, bool]) -> None:
+    hidden_dim, attention_layers, human_decks_path, stream_norm, focus_film = init_spec
     torch.set_num_threads(1)
     agent, obs_space = build_agent(
         hidden_dim=hidden_dim,
         attention_layers=attention_layers,
-        decision_memory=decision_memory,
         stream_norm=stream_norm,
         focus_film=focus_film,
         bucketed_shapes=True,
@@ -172,30 +167,30 @@ def safe_clone(env: _ForkEnv) -> managym.Env | None:
         return None
 
 
-def _safe_encode_one(obs: managym.Observation, *, obs_space: ObservationSpace) -> managym.ObservationBatch | None:
+def _safe_encode_one(obs: managym.Observation, *, obs_space: ObservationSpec) -> managym.ObservationBatch | None:
     try:
-        return managym.encode_observation_batch([obs], obs_space.layout, obs_space.config.action_overflow)
+        return encode_observations([obs], obs_space)
     except engine_error_types():
         return None
 
 
 def _safe_eval_one(
-    scope: PolicyInference, obs: managym.Observation, *, obs_space: ObservationSpace
+    scope: PolicyScope, obs: managym.Observation, *, obs_space: ObservationSpec
 ) -> tuple[tuple[float, ...], float]:
     try:
-        probs, val = evaluate_observation(scope, obs_space, obs)
+        probs, val = evaluate_observation(scope, obs, obs_spec=obs_space)
     except engine_error_types():
         return (), 0.0
     return probs, float(val)
 
 
 def batched_eval(
-    scope: PolicyInference,
+    scope: PolicyScope,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     observations: Sequence[managym.Observation],
 ) -> tuple[list[tuple[float, ...]], list[float], list[managym.ObservationBatch | None]]:
-    max_actions = obs_space.config.max_actions
+    max_actions = obs_space.max_actions
     batch_indices: list[int] = []
     encoded_list: list[managym.ObservationBatch] = []
     counts: list[int] = []
@@ -218,7 +213,7 @@ def batched_eval(
     if encoded_list:
         batch_obs = concat_observation_batches(encoded_list)
         with torch.no_grad():
-            logits, raw_val = scope.agent(scope.prepare(batch_obs))
+            logits, raw_val = scope.net(scope.prepare(batch_obs))
             probs_t = torch.softmax(logits, dim=-1).cpu()
             scalars = raw_val.float().reshape(-1).cpu().tolist()
         for row_idx, out_idx in enumerate(batch_indices):
@@ -247,7 +242,7 @@ def _maybe_harvest_root(
     env: managym.Env,
     obs: managym.Observation,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     probs: Sequence[float],
     allowed: frozenset[str] | None,
     sample_prob: float,
@@ -255,9 +250,7 @@ def _maybe_harvest_root(
     base_seed: int,
 ) -> HarvestedRoot | None:
     kind = _ACTION_SPACE_NAMES.get(int(obs.action_space.action_space_type), "unknown")
-    eligible = _MIN_BRANCH_ACTIONS <= len(probs) <= obs_space.config.max_actions and (
-        allowed is None or kind in allowed
-    )
+    eligible = _MIN_BRANCH_ACTIONS <= len(probs) <= obs_space.max_actions and (allowed is None or kind in allowed)
     if not eligible or rng.random() >= sample_prob:
         return None
     hero_idx = env.current_agent_index()
@@ -291,15 +284,15 @@ def _safe_reset(env: managym.Env, deal: Deal) -> managym.Observation | None:
 def harvest_roots_from_deal(
     deal: Deal,
     *,
-    scope: PolicyInference,
-    obs_space: ObservationSpace,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
     remaining: int,
     allowed: frozenset[str] | None,
     config: BatchedForkConfig,
     rng: random.Random,
     base_seed: int,
 ) -> list[HarvestedRoot]:
-    use_memory = obs_space.config.max_decision_records > 0
+    use_memory = obs_space.max_decision_records > 0
     env = managym.Env(seed=deal.seed, skip_trivial=True, decision_memory=use_memory)
     obs = _safe_reset(env, deal)
     roots: list[HarvestedRoot] = []
@@ -374,8 +367,8 @@ def _maybe_record_value_sample(
 def _step_all_branches(
     branches: Sequence[ActiveBranch],
     *,
-    scope: PolicyInference,
-    obs_space: ObservationSpace,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
     config: BatchedForkConfig,
 ) -> None:
     horizon = config.rollout_horizon
@@ -466,7 +459,7 @@ def _batch_worker_task(args: tuple[dict[str, np.ndarray], int, BatchedForkConfig
         deals = build_deals(_BATCH_WORKER.decks or elemental_decks(), count=deal_count, seed=seed, decklists="closed")
     rng, allowed = random.Random(seed), (None if config.decision_kinds is None else frozenset(config.decision_kinds))
     roots: list[HarvestedRoot] = []
-    with agent.inference_scope() as scope:
+    with PolicyScope(agent) as scope:
         for deal_idx, deal in enumerate(deals):
             if len(roots) >= target_forks:
                 break
@@ -490,7 +483,6 @@ def _batch_worker_task(args: tuple[dict[str, np.ndarray], int, BatchedForkConfig
 class BatchedForkCollectorPool:
     _hidden_dim: int
     _attention_layers: int
-    _decision_memory: DecisionMemoryKind
     _stream_norm: bool
     _focus_film: bool
     _num_workers: int
@@ -502,14 +494,13 @@ class BatchedForkCollectorPool:
         *,
         hidden_dim: int,
         attention_layers: int,
-        decision_memory: DecisionMemoryKind = "none",
         stream_norm: bool = False,
         focus_film: bool = False,
         num_workers: int = 8,
         human_decks_path: Path | None = None,
     ) -> None:
         self._hidden_dim, self._attention_layers = hidden_dim, attention_layers
-        self._decision_memory, self._num_workers = decision_memory, max(1, num_workers)
+        self._num_workers = max(1, num_workers)
         self._stream_norm, self._focus_film = stream_norm, focus_film
         self._human_decks_path, self._pool = human_decks_path, None
 
@@ -518,7 +509,6 @@ class BatchedForkCollectorPool:
             (
                 self._hidden_dim,
                 self._attention_layers,
-                self._decision_memory,
                 self._human_decks_path,
                 self._stream_norm,
                 self._focus_film,
@@ -533,7 +523,7 @@ class BatchedForkCollectorPool:
             self._pool.join()
             self._pool = None
 
-    def collect(self, agent: ActorCritic, *, config: BatchedForkConfig, seed: int) -> BatchedForkResult:
+    def collect(self, agent: PolicyNet, *, config: BatchedForkConfig, seed: int) -> BatchedForkResult:
         if self._pool is None:
             msg = "BatchedForkCollectorPool must be entered as a context manager before collect()"
             raise RuntimeError(msg)
