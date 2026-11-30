@@ -22,9 +22,10 @@ each seam exists.
 | `jace.belief` | Pure-tensor opponent belief models, history buffers, override projection, and Turn-0 `V_0` (`types`, `embeddings`, `prior`, `history`, `model`, `project`, `v0`, `aux_head`) |
 | `jace.eval` | Unified player registry, mirrored deals, parallel adaptive judging, Arena ledger, puzzles, forensics, probe diffs (`players`, `deals`, `parallel`, `arena`, `report`, `puzzles`, `forensics`, `diffs`) |
 | `jace.collect` | Closed-decklist `ActorCritic` factory, deck/curriculum loading, collectors (`agent`, `decks`, `local`, `pool`) |
+| `jace.policy` | Jace-native v11 gameplay `PolicyNet`, `PolicyScope`, CSR `ObservationBatch` prep, catalog binding, `.safetensors` I/O (`spec`, `catalog`, `prepare`, `encoders`, `model`, `checkpoint`) |
 | `jace.rl` | Pure-tensor RL math (`credit`, `losses`, `select`, `schedules`, `ema`, `pool`, `prefetch`, `diagnostics`) and `loop` |
 | `jace.storage` | Gameplay folders (`gameplay.py`) and locked, SHA-256 verified run records (`pretrain.py`) |
-| `jace.cards` | `CardPool`, `CardRecord`, `CardId`, `Pool`, `Deck`, and `Rarity` |
+| `jace.cards` | `CardPool`, `CardRecord`, `CardId`, `Pool`, `Deck`, `Rarity`, `CardVectors`, `CardTable`, and packed-GRU `PackedProgramEncoder` |
 | `jace.data` | 17Lands/MTGJSON loaders, CRC-32 splits, program tokens, `catalog` seam |
 | `jace.manabot_seam` | Sole authorized isolation boundary to upstream `manabot` (retirement seam) |
 | `jace.modules` | Shared transformer builder, packed `encode_real`, device selection |

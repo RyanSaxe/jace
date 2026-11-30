@@ -203,6 +203,10 @@ _PLACED_READINGS: Mapping[tuple[str, str], Reading] = {
     ("effects", "valid"): Reading.MASK,
 }
 
+# Compatibility-only table for loading pre-0.2.7 `.safetensors` checkpoints
+# (such as Flagship-u2000) saved before `input_readings` metadata existed.
+# Delete `_LEGACY_PLACED_READINGS` and `legacy_readings` once Jace no longer
+# needs to load pre-0.2.7 checkpoints.
 _LEGACY_PLACED_READINGS: Mapping[tuple[str, str], Reading] = {
     ("actions", "continuation"): Reading.GATHER,
     ("actions", "valid"): Reading.MASK,

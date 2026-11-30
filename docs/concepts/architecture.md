@@ -44,10 +44,13 @@ Gameplay self-play makes no assumptions about how a deck was produced. Any legal
 deck source works, from the 10-deck lab to cached 17Lands decks or constructed
 decks.
 
-- **Policy and critic (`jace.collect.agent`).** A closed-decklist `ActorCritic`
-  reads hidden-information board observations (cards, permanents, stack, and
-  optional decision memory), scores legal moves through a FiLM-conditioned
-  action head, and estimates outcomes with a 3-class Win/Draw/Loss (WDL) critic.
+- **Policy and critic (`jace.policy`, `jace.collect.agent`).** `jace.policy`
+  owns Jace's v11 `PolicyNet` directly on `managym.ObservationBatch` and
+  `jace.cards.packed_gru` (scoring legal moves through a FiLM-conditioned action
+  head and estimating outcomes with a 3-class Win/Draw/Loss critic, with exact
+  `.safetensors` weight parity for existing checkpoints). `jace.collect.agent`
+  still wires the training/collector factory through `jace.manabot_seam` while
+  collection migrates onto `managym.VectorEnv`.
 - **Parallel collection (`jace.collect`).** Persistent CPU worker processes
   (`MultiProcessCollector`) or local collectors (`LocalShardedCollector`) play
   complete games under a frozen behavior snapshot, isolate per-game engine
@@ -148,9 +151,9 @@ a row). Four seams do most of the structural work:
 - **Separate `managym` and `manabot` import boundaries.** Only
   `src/jace/manabot_seam.py` imports upstream `manabot`, and upstream training
   loops or learner recipes are never imported. Direct `managym` imports stay
-  inside designated engine-facing layers (`data.catalog`, `rl.loop`, `collect`,
-  `eval`, `forks`, `storage.gameplay`, `studio`, `train`), keeping pure math and
-  non-RL code decoupled from upstream `manabot`.
+  inside designated engine-facing layers (`data.catalog`, `policy`, `rl.loop`,
+  `collect`, `eval`, `forks`, `storage.gameplay`, `studio`, `train`), keeping
+  pure math and non-RL code decoupled from upstream `manabot`.
 - **Leaf packages never depend on higher orchestration.** Leaf packages
   (`modules`, `cards`, `data`, `storage.pretrain`) cannot import higher layers
   or `manabot_seam`; `jace.collect` cannot import `eval`, `forks`, or `train`;

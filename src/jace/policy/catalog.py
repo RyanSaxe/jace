@@ -298,6 +298,10 @@ class LookupTables:
         return out
 
 
+# Compatibility-only catalog rebinding (`_renames_by_family` through
+# `bind_writer_catalog`) for loading checkpoints trained on earlier `managym`
+# worlds (such as Flagship-u2000) onto the current card/token catalog. Delete
+# this section once Jace only loads checkpoints trained on the current world.
 def _renames_by_family() -> dict[str, dict[int, int | None]]:
     tokens, records = managym.catalog_token_renames()
     families = {
