@@ -242,17 +242,20 @@ def _new_env_for_game(game: RecordedGame) -> tuple[managym.Env, managym.Observat
             decklist=dict(spec.decklist),
             sideboard=dict(spec.sideboard) if spec.sideboard else None,
             world=spec.world,
-            disclosure=spec.disclosure,
         )
         for spec in game.players
     ]
+    disclosures = [spec.disclosure for spec in game.players if spec.disclosure is not None]
+    setup: managym.GameSetup | list[managym.PlayerConfig] = (
+        managym.GameSetup(configs, decklists=disclosures[0]) if disclosures else configs
+    )
     env = managym.Env(
         seed=game.seed,
         skip_trivial=game.skip_trivial,
         decision_memory=game.decision_memory,
         decision_memory_include_own=game.decision_memory_include_own,
     )
-    obs, _ = env.reset(configs)
+    obs, _ = env.reset(setup)
     return env, obs
 
 

@@ -94,17 +94,17 @@ def _validate_format_id(format_id: str) -> str:
     return cleaned
 
 
-def _determinize_or_seed(
-    cloned: managym.Env,
+def _restore_crn_branch(
+    snap: managym.GameSnapshot,
     *,
     deal_seed: int,
     acting_seat: int,
     step_errors: tuple[type[BaseException], ...],
-) -> None:
+) -> managym.Env:
     try:
-        cloned.determinize(deal_seed, acting_seat)
+        return snap.restore(managym.RestoreOptions.determinize(viewer=acting_seat, seed=deal_seed))
     except step_errors:
-        cloned.set_seed(deal_seed)
+        return snap.restore(managym.RestoreOptions.shuffle_libraries(seed=deal_seed))
 
 
 def _rollout_heuristic(
@@ -132,7 +132,7 @@ def _rollout_heuristic(
 
 
 def _play_single_crn_branch(
-    env: managym.Env,
+    snap: managym.GameSnapshot,
     *,
     action_idx: int,
     deal_seed: int,
@@ -142,8 +142,7 @@ def _play_single_crn_branch(
     max_plies: int,
 ) -> float:
     step_errors = engine_step_errors()
-    cloned = env.clone_env()
-    _determinize_or_seed(cloned, deal_seed=deal_seed, acting_seat=acting_seat, step_errors=step_errors)
+    cloned = _restore_crn_branch(snap, deal_seed=deal_seed, acting_seat=acting_seat, step_errors=step_errors)
     try:
         obs, _, done, truncated, _ = cloned.step(action_idx)
     except step_errors:
@@ -174,13 +173,14 @@ def _run_paired_crn_outcomes(
     max_plies: int = _PROMOTE_MAX_PLIES,
 ) -> dict[int, list[float]]:
     heuristic = managym.Heuristic()
+    snap = env.snapshot()
     outcomes: dict[int, list[float]] = {idx: [] for idx in action_indices}
     for deal_idx in range(playouts):
         deal_seed = seed * 1_000_003 + deal_idx * 9973
         for action_idx in action_indices:
             outcomes[action_idx].append(
                 _play_single_crn_branch(
-                    env,
+                    snap,
                     action_idx=action_idx,
                     deal_seed=deal_seed,
                     acting_seat=acting_seat,

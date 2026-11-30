@@ -89,6 +89,7 @@ class _RecordedReplay:
     seed: int
     hero_seat: int
     players: tuple[managym.PlayerConfig, ...]
+    decklists: str | None
     actions: tuple[int, ...]
     winner: int | None
     skip_trivial: bool
@@ -112,26 +113,28 @@ def _hero_seat_from_context(context: object) -> int:
     return 0
 
 
-def _player_configs_from_raw(raw_players: object) -> tuple[managym.PlayerConfig, ...]:
+def _player_configs_from_raw(raw_players: object) -> tuple[tuple[managym.PlayerConfig, ...], str | None]:
     if not isinstance(raw_players, list):
-        return ()
+        return (), None
     configs: list[managym.PlayerConfig] = []
+    decklists: str | None = None
     for entry in raw_players:
         if not isinstance(entry, Mapping):
             continue
         deck = {str(k): int(v) for k, v in d.items()} if isinstance(d := entry.get("decklist"), Mapping) else {}
         sb = {str(k): int(v) for k, v in s.items()} if isinstance(s := entry.get("sideboard"), Mapping) else None
         world, disc = entry.get("world"), entry.get("disclosure")
+        if decklists is None and disc in ("open", "closed"):
+            decklists = str(disc)
         configs.append(
             managym.PlayerConfig(
                 name=str(entry.get("name") or f"player_{len(configs)}"),
                 decklist=deck,
                 sideboard=sb or None,
                 world=world if isinstance(world, str) else None,
-                disclosure=disc if disc in ("open", "closed") else None,
             )
         )
-    return tuple(configs)
+    return tuple(configs), decklists
 
 
 def _load_recorded_replays(jsonl_path: Path, *, run_id: str, iteration: int) -> list[_RecordedReplay]:
@@ -150,6 +153,7 @@ def _load_recorded_replays(jsonl_path: Path, *, run_id: str, iteration: int) -> 
             raw_seed = item.get("seed", 0)
             seat = _hero_seat_from_context(item.get("context")) if "context" in item else top_seat
             actions = tuple(a for a in acts if isinstance(a, int) and not isinstance(a, bool))
+            players, decklists = _player_configs_from_raw(item.get("players"))
             replays.append(
                 _RecordedReplay(
                     run_id,
@@ -157,7 +161,8 @@ def _load_recorded_replays(jsonl_path: Path, *, run_id: str, iteration: int) -> 
                     len(replays),
                     int(raw_seed) if isinstance(raw_seed, (int, float)) else 0,
                     seat,
-                    _player_configs_from_raw(item.get("players")),
+                    players,
+                    decklists,
                     actions,
                     winner,
                     skip_triv,
@@ -336,7 +341,12 @@ def _mine_and_store_game(
     try:
         env = managym.Env(seed=replay.seed, skip_trivial=replay.skip_trivial, decision_memory=replay.decision_memory)
         obs: managym.Observation | None
-        obs, _ = env.reset(list(replay.players))
+        setup: managym.GameSetup | list[managym.PlayerConfig] = (
+            managym.GameSetup(list(replay.players), decklists=replay.decklists)
+            if replay.decklists in ("open", "closed")
+            else list(replay.players)
+        )
+        obs, _ = env.reset(setup)
     except engine_step_errors():
         return 0, 0
     checked, admitted, prev_hero = 0, 0, None

@@ -168,29 +168,39 @@ def engine_step_errors() -> tuple[type[BaseException], ...]:
     return (*engine_errs, managym.ObservationCapacity, RuntimeError, ValueError, IndexError)
 
 
-def _determinize_env(env: PuzzleEnv, *, deal_seed: int, acting_seat: int) -> None:
-    step_errors = engine_step_errors()
+def _restore_paired_env(
+    env: PuzzleEnv,
+    snap: managym.GameSnapshot | None,
+    *,
+    deal_seed: int,
+    acting_seat: int,
+    step_errors: tuple[type[BaseException], ...],
+) -> PuzzleEnv:
+    if snap is not None:
+        try:
+            return snap.restore(managym.RestoreOptions.determinize(viewer=acting_seat, seed=deal_seed))
+        except step_errors:
+            return snap.restore(managym.RestoreOptions.shuffle_libraries(seed=deal_seed))
+    cloned = env.clone_env()
     try:
-        env.determinize(deal_seed, acting_seat)
+        cloned.determinize(deal_seed, acting_seat)
     except step_errors:
-        set_seed = getattr(env, "set_seed", None)
-        if callable(set_seed):
-            try:
-                set_seed(deal_seed)
-            except step_errors:
-                return
+        return cloned
+    return cloned
 
 
 def _spawn_paired_branches(
     env: PuzzleEnv, *, best_action: int, alt_action: int, playouts: int, acting_seat: int, seed: int
 ) -> list[_PlayoutBranch]:
     step_errors = engine_step_errors()
+    snap = env.snapshot() if isinstance(env, managym.Env) else None
     branches: list[_PlayoutBranch] = []
     for pair_idx in range(playouts):
         deal_seed = seed * 1_000_003 + pair_idx * 9973
         for arm_idx, root_action in enumerate((best_action, alt_action)):
-            cloned = env.clone_env()
-            _determinize_env(cloned, deal_seed=deal_seed, acting_seat=acting_seat)
+            cloned = _restore_paired_env(
+                env, snap, deal_seed=deal_seed, acting_seat=acting_seat, step_errors=step_errors
+            )
             errored = False
             try:
                 next_obs, _, done, truncated, _ = cloned.step(root_action)
