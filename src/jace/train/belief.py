@@ -32,8 +32,10 @@ from jace.belief import (
     save_belief_net,
     save_format_prior,
 )
-from jace.belief.embeddings import CardTable, own_parameters
+from jace.cards import CardTable, PackedProgramEncoder
 from jace.collect.decks import load_human_deck_catalog
+from jace.data.catalog import engine_cards, program_vocabulary
+from jace.data.programs import FIRST_PROGRAM_TOKEN, program_tokens_for_names
 from jace.eval.arena import SearchConfigSummary
 from jace.forks.arena import run_search_arena_match
 from jace.modules import default_device_name
@@ -44,11 +46,12 @@ if TYPE_CHECKING:
 
 __all__ = (
     "BeliefExperimentConfig",
-    "build_cooccurrence_card_table",
+    "build_program_card_encoder",
     "evaluate_belief_metrics",
     "evaluate_v0_metrics",
     "main",
     "run_belief_experiment",
+    "save_v0_checkpoint",
 )
 
 _CARD_VEC_DIM = 32
@@ -81,21 +84,33 @@ class BeliefExperimentConfig:
     arena_workers: int = 1
 
 
-def build_cooccurrence_card_table(train_decks: Tensor, *, width: int = _CARD_VEC_DIM) -> CardTable:
-    decks_f = train_decks.to(dtype=torch.float32)
-    centered = decks_f - decks_f.mean(dim=0, keepdim=True)
-    # Use low-rank SVD on transposed deck matrix (C x N) to avoid O(N^2) memory.
-    num_cards = decks_f.shape[1]
-    q = min(width, num_cards, max(1, decks_f.shape[0]))
-    if q < 1:
-        return CardTable(torch.zeros((num_cards, width), dtype=torch.float32))
-    u, s, _ = torch.svd_lowrank(centered.T, q=q, niter=2)
-    raw = u * s.unsqueeze(0)
-    if raw.shape[1] < width:
-        pad = torch.zeros((num_cards, width - raw.shape[1]), dtype=torch.float32)
-        raw = torch.cat((raw, pad), dim=1)
-    norms = raw.norm(dim=-1, keepdim=True).clamp_min(_EPS)
-    return CardTable(raw / norms)
+def build_program_card_encoder(card_names: Sequence[str], *, width: int = _CARD_VEC_DIM) -> PackedProgramEncoder:
+    vocab = program_vocabulary()
+    programs = {card.name: card.program for card in engine_cards()}
+    tokens = program_tokens_for_names(card_names, programs=programs, vocabulary=vocab)
+    return PackedProgramEncoder(
+        tokens,
+        vocabulary_size=FIRST_PROGRAM_TOKEN + len(vocab),
+        width=width,
+    )
+
+
+def save_v0_checkpoint(path: Path, predictor: MatchupPredictor) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    emb = predictor.deck_encoder.embedding
+    raw_state = predictor.state_dict()
+    if isinstance(emb, CardTable):
+        frozen = emb.table.detach().cpu()
+        cleaned = raw_state
+    else:
+        with torch.no_grad():
+            card_ids = torch.arange(emb.cards, device=emb.device, dtype=torch.int64)
+            frozen = emb(card_ids).detach().cpu()
+        cleaned = {k: v for k, v in raw_state.items() if not k.startswith("deck_encoder.embedding.")}
+        cleaned["deck_encoder.embedding.table"] = frozen
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+    torch.save({"width": predictor.width, "card_table": frozen, "state_dict": cleaned}, tmp_path)
+    tmp_path.replace(path)
 
 
 def _scale_prior_baseline(deck_prior: Tensor, *, hand_sizes: Tensor, lib_sizes: Tensor) -> tuple[Tensor, Tensor]:
@@ -224,7 +239,7 @@ def _train_belief_model(
     *,
     train_ds: BeliefDataset,
     val_ds: BeliefDataset,
-    card_table: CardTable,
+    card_encoder: PackedProgramEncoder,
     copy_limits: Tensor | None,
     hidden_dim: int,
     epochs: int,
@@ -235,10 +250,10 @@ def _train_belief_model(
     t0: float,
 ) -> tuple[BeliefNet, dict[str, object]]:
     torch.manual_seed(seed)
-    model = BeliefNet(signal_dim=GAMEPLAY_SIGNAL_DIM, hidden_dim=hidden_dim, embedding=card_table, dropout=0.2).to(
+    model = BeliefNet(signal_dim=GAMEPLAY_SIGNAL_DIM, hidden_dim=hidden_dim, embedding=card_encoder, dropout=0.2).to(
         device
     )
-    optimizer = torch.optim.AdamW(own_parameters(model, card_table), lr=lr, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     limits_dev = copy_limits.to(device=device) if copy_limits is not None else None
     n_rows = train_ds.revealed_counts.shape[0]
@@ -328,19 +343,19 @@ def _train_v0_model(
     train_ds: BeliefDataset,
     val_ds: BeliefDataset,
     prior: FormatPrior,
-    card_table: CardTable,
+    card_encoder: PackedProgramEncoder,
     epochs: int,
     lr: float,
     device: torch.device,
     seed: int,
 ) -> tuple[MatchupPredictor, dict[str, object]]:
     torch.manual_seed(seed)
-    predictor = MatchupPredictor(card_table, width=32, layers=2, heads=4, dropout=0.3).to(device)
+    predictor = MatchupPredictor(card_encoder, width=32, layers=2, heads=4, dropout=0.3).to(device)
     if train_ds.matchup_outcomes.numel() == 0:
         predictor.cpu().eval()
         return predictor, {"matchup_val": evaluate_v0_metrics(torch.empty(0), torch.empty(0))}
 
-    optimizer = torch.optim.AdamW(own_parameters(predictor, card_table), lr=lr, weight_decay=5e-2)
+    optimizer = torch.optim.AdamW(predictor.parameters(), lr=lr, weight_decay=5e-2)
     loss_fn = nn.BCEWithLogitsLoss()
     field_dev = prior.mean_copies.to(device=device, dtype=torch.float32)
     my_tr = train_ds.matchup_my_decks.to(device)
@@ -448,7 +463,6 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
     )
     prior = fit_format_prior(cfg.format_id, catalog.card_names, catalog.train_decks)
     save_format_prior(belief_dir / "prior.pt", prior)
-    card_table = build_cooccurrence_card_table(catalog.train_decks)
 
     _log_phase(t0, f"[2/5] Collecting {cfg.train_games} train + {cfg.val_games} held-out closed-decklist games")
     train_ds = collect_belief_dataset(
@@ -490,7 +504,7 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
     belief_net, train_info = _train_belief_model(
         train_ds=train_ds,
         val_ds=val_ds,
-        card_table=card_table,
+        card_encoder=build_program_card_encoder(catalog.card_names),
         copy_limits=prior.copy_limits,
         hidden_dim=cfg.hidden_dim,
         epochs=cfg.epochs,
@@ -510,13 +524,13 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
         train_ds=train_ds,
         val_ds=val_ds,
         prior=prior,
-        card_table=card_table,
+        card_encoder=build_program_card_encoder(catalog.card_names),
         epochs=cfg.v0_epochs,
         lr=cfg.v0_lr,
         device=device,
         seed=cfg.seed,
     )
-    torch.save({"card_table": card_table.state_dict(), "state_dict": v0_model.state_dict()}, belief_dir / "v0.pt")
+    save_v0_checkpoint(belief_dir / "v0.pt", v0_model)
 
     _log_phase(t0, f"[5/5] Arena H2H ({cfg.arena_deals} deals)")
     arena_records = _run_arena_h2h(cfg, belief_dir=belief_dir, device=device)

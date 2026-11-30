@@ -10,7 +10,7 @@ engine's vocabulary of pairs. The vocabulary comes from the engine and not
 from a pool, so a pair gets the same token id in every pool.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import torch
 from torch import Tensor
@@ -25,6 +25,7 @@ __all__ = (
     "UNKNOWN_TOKEN",
     "ProgramTooLongError",
     "program_tokens",
+    "program_tokens_for_names",
 )
 
 PADDING_TOKEN = 0
@@ -41,6 +42,42 @@ class ProgramTooLongError(ValueError):
         )
 
 
+def _encode_program_row(
+    name: str,
+    program: Sequence[int],
+    *,
+    vocabulary: Mapping[tuple[int, int], int],
+) -> list[int]:
+    pairs = zip(program[0::2], program[1::2], strict=True)
+    row = [FIRST_PROGRAM_TOKEN + vocabulary[pair] if pair in vocabulary else UNKNOWN_TOKEN for pair in pairs]
+    if len(row) > MAX_PROGRAM_TOKENS:
+        raise ProgramTooLongError(name, pairs=len(row))
+    return row or [NO_PROGRAM_TOKEN]
+
+
+def program_tokens_for_names(
+    card_names: Sequence[str],
+    *,
+    programs: Mapping[str, Sequence[int]],
+    vocabulary: Mapping[tuple[int, int], int],
+) -> Tensor:
+    """Return int64 `[cards, longest]` padded program token ids for ordered `card_names`.
+
+    Cards missing from `programs` or carrying an empty engine program receive the
+    single token `NO_PROGRAM_TOKEN`. Raises `ProgramTooLongError` when a card's
+    program exceeds `MAX_PROGRAM_TOKENS` pairs, and `ValueError` when `card_names`
+    is empty.
+    """
+    if not card_names:
+        msg = "program_tokens_for_names requires at least one card name"
+        raise ValueError(msg)
+    rows = [_encode_program_row(name, programs.get(name, ()), vocabulary=vocabulary) for name in card_names]
+    tokens = torch.full((len(rows), max(map(len, rows))), PADDING_TOKEN, dtype=torch.int64)
+    for card, row in enumerate(rows):
+        tokens[card, : len(row)] = torch.tensor(row)
+    return tokens
+
+
 def program_tokens(pool: CardPool, *, vocabulary: Mapping[tuple[int, int], int]) -> Tensor:
     """Return int64 `[cards, longest]`, each card's program as token ids, one row per card of `pool` in card id order.
 
@@ -54,14 +91,9 @@ def program_tokens(pool: CardPool, *, vocabulary: Mapping[tuple[int, int], int])
     Raises `ProgramTooLongError` when a program has more than
     `MAX_PROGRAM_TOKENS` pairs.
     """
-    rows: list[list[int]] = []
-    for card in range(len(pool)):
-        program = pool[card].program
-        pairs = zip(program[0::2], program[1::2], strict=True)
-        row = [FIRST_PROGRAM_TOKEN + vocabulary[pair] if pair in vocabulary else UNKNOWN_TOKEN for pair in pairs]
-        if len(row) > MAX_PROGRAM_TOKENS:
-            raise ProgramTooLongError(pool[card].name, pairs=len(row))
-        rows.append(row or [NO_PROGRAM_TOKEN])
+    rows = [
+        _encode_program_row(pool[card].name, pool[card].program, vocabulary=vocabulary) for card in range(len(pool))
+    ]
     tokens = torch.full((len(rows), max(map(len, rows))), PADDING_TOKEN, dtype=torch.int64)
     for card, row in enumerate(rows):
         tokens[card, : len(row)] = torch.tensor(row)

@@ -36,7 +36,7 @@ storage, and runnable CLIs. Imports flow downward only and are enforced by
 | `src/jace/collect/` | Closed-decklist `ActorCritic` factory, deck/curriculum loading, and in-process / multi-process collectors (`agent`, `decks`, `local`, `pool`) | Yes |
 | `src/jace/rl/` | Pure-tensor RL math (`credit`, `losses`, `select`, `schedules`, `ema`, `pool`, `prefetch`, `diagnostics`) and collection bridge (`loop`) | Only `loop.py` |
 | `src/jace/storage/` | Gameplay run folders (`gameplay.py`) and file-locked run records (`pretrain.py`, leaf) | Only `gameplay.py` |
-| `src/jace/cards/` | `CardPool`, `CardRecord`, `CardId`, `Pool`, `Deck`, and `Rarity` (leaf) | No |
+| `src/jace/cards/` | `CardPool`, `CardRecord`, `CardId`, `Pool`, `Deck`, `Rarity`, `CardVectors`, `CardTable`, and packed-GRU `PackedProgramEncoder` (leaf) | No |
 | `src/jace/data/` | 17Lands and MTGJSON loaders, deterministic splits, program tokens, and engine `catalog.py` seam (leaf) | Only `catalog.py` |
 | `src/jace/manabot_seam.py` | Sole authorized isolation boundary to upstream `manabot` (retirement seam, leaf) | Yes (`manabot` only) |
 | `src/jace/modules.py` | Shared transformer builder, packed `encode_real`, and device selection (leaf) | No |

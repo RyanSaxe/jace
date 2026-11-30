@@ -1,0 +1,249 @@
+"""Packed-GRU program card encoder shared across Jace models.
+
+Encodes each card's `managym` rules program (a variable-length sequence of
+`(kind, value)` token ids padded with `padding_idx`) into a dense vector using
+a one-layer GRU over packed real tokens only, matching gameplay RL's
+`SemanticCardEncoder` pattern with zero per-card ID parameters and zero engine
+or `manabot` imports.
+
+Every downstream model (`BeliefNet`, `SetTransformerPrior`, `MatchupPredictor`,
+`PolicyBeliefAuxHead`, and future draft/deck models) reads card vectors through
+the `CardVectors` protocol and owns its own task-specific projection head.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, override
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional
+from torch.nn.utils.rnn import PackedSequence
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+__all__ = (
+    "CardTable",
+    "CardVectors",
+    "PackedProgramEncoder",
+    "ProgramSchedule",
+    "own_parameters",
+    "pack_programs",
+    "packed_gru",
+)
+
+_PROGRAM_NDIM = 2
+_CHUNK_STEPS = 64
+
+
+class CardVectors(Protocol):
+    @property
+    def cards(self) -> int: ...
+
+    @property
+    def width(self) -> int: ...
+
+    @property
+    def device(self) -> torch.device: ...
+
+    def __call__(self, cards: Tensor) -> Tensor: ...
+
+
+class CardTable(nn.Module):
+    def __init__(self, table: Tensor) -> None:
+        super().__init__()
+        self.table: Tensor
+        self.register_buffer("table", table.detach().clone())
+
+    @property
+    def cards(self) -> int:
+        return self.table.shape[0]
+
+    @property
+    def width(self) -> int:
+        return self.table.shape[1]
+
+    @property
+    def device(self) -> torch.device:
+        return self.table.device
+
+    @override
+    def forward(self, cards: Tensor) -> Tensor:
+        return self.table[cards]
+
+
+def own_parameters(model: nn.Module, embedding: nn.Module) -> tuple[nn.Parameter, ...]:
+    shared = {id(parameter) for parameter in embedding.parameters()}
+    return tuple(parameter for parameter in model.parameters() if id(parameter) not in shared)
+
+
+@dataclass(frozen=True, slots=True)
+class ProgramSchedule:
+    packed_tokens: Tensor
+    sizes: tuple[int, ...]
+    restore: Tensor
+
+
+def pack_programs(program: Tensor, *, padding_idx: int = 0) -> ProgramSchedule:
+    """Pack `[cards, longest]` padded token ids into time-major real-token order.
+
+    Sequences are sorted by descending real-token length (`stable=True`) so step
+    `t` holds the `sizes[t]` active sequences. Every card must contain at least
+    one non-padding token; empty rows raise `ValueError`.
+    """
+    if program.ndim != _PROGRAM_NDIM or program.shape[0] == 0:
+        msg = f"program must be a non-empty 2D tensor [cards, longest], got shape {tuple(program.shape)}"
+        raise ValueError(msg)
+    real = program != padding_idx
+    lengths = real.sum(dim=1)
+    if bool((lengths <= 0).any()):
+        empty_row = int(lengths.argmin().item())
+        msg = f"card row {empty_row} has no non-padding program tokens"
+        raise ValueError(msg)
+    order = lengths.argsort(descending=True, stable=True)
+    sorted_lengths = lengths[order]
+    sorted_program = program[order]
+    max_len = int(sorted_lengths[0].item())
+    sizes = tuple(int((sorted_lengths > step).sum().item()) for step in range(max_len))
+    chunks = [sorted_program[:live, step] for step, live in enumerate(sizes)]
+    packed_tokens = torch.cat(chunks, dim=0).to(dtype=torch.int64)
+    restore = torch.empty_like(order)
+    restore[order] = torch.arange(order.shape[0], device=order.device, dtype=order.dtype)
+    return ProgramSchedule(packed_tokens=packed_tokens, sizes=sizes, restore=restore)
+
+
+def _unrolled_packed_gru(
+    gru: nn.GRU,
+    data: Tensor,
+    *,
+    sizes: Sequence[int],
+    initial: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    w_ih = gru.get_parameter("weight_ih_l0")
+    w_hh = gru.get_parameter("weight_hh_l0")
+    b_ih = gru.get_parameter("bias_ih_l0")
+    b_hh = gru.get_parameter("bias_hh_l0")
+    width = gru.hidden_size
+    projected = functional.linear(data.to(dtype=w_ih.dtype), w_ih, b_ih)
+    state = projected.new_zeros(sizes[0], width) if initial is None else initial.to(dtype=projected.dtype)
+    outputs: list[Tensor] = []
+    finished: list[Tensor] = []
+    offset = 0
+    for step, live in enumerate(sizes):
+        x = projected[offset : offset + live]
+        offset += live
+        recurrent = functional.linear(state[:live], w_hh, b_hh)
+        gates = torch.sigmoid(x[:, : 2 * width] + recurrent[:, : 2 * width])
+        reset, update = gates[:, :width], gates[:, width:]
+        candidate = torch.tanh(x[:, 2 * width :] + reset * recurrent[:, 2 * width :])
+        state = torch.lerp(candidate, state[:live], update)
+        outputs.append(state)
+        next_live = sizes[step + 1] if step + 1 < len(sizes) else 0
+        if next_live < live:
+            finished.append(state[next_live:])
+    return torch.cat(outputs, dim=0), torch.cat(finished[::-1], dim=0)
+
+
+def packed_gru(
+    gru: nn.GRU,
+    data: Tensor,
+    *,
+    sizes: Sequence[int],
+    initial: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Run a 1-layer `nn.GRU` over packed rows `[N, I]` with per-step `sizes`.
+
+    Uses PyTorch's fused `PackedSequence` kernel on CPU and CUDA, and a hoisted
+    input-projection recurrence on MPS where `PackedSequence` dispatches slowly.
+    Returns `(packed_outputs [N, H], final_hidden [sizes[0], H])` in sorted order.
+    """
+    if data.device.type == "mps":
+        return _unrolled_packed_gru(gru, data, sizes=sizes, initial=initial)
+    packed = PackedSequence(data, torch.tensor(sizes, dtype=torch.int64))
+    output, hidden = gru(packed, None if initial is None else initial.unsqueeze(0))
+    return output.data, hidden[0]
+
+
+class PackedProgramEncoder(nn.Module):
+    """Encode each card's engine program with a packed 1-layer GRU.
+
+    `program` is int64 `[cards, longest]` padded with `padding_idx` (as returned
+    by `jace.data.program_tokens` or `jace.data.program_tokens_for_names`). Only
+    non-padding tokens are embedded and stepped through the GRU, so a card's
+    vector depends strictly on its own rules program regardless of pool ordering
+    or maximum sequence length.
+    """
+
+    def __init__(
+        self,
+        program: Tensor,
+        *,
+        vocabulary_size: int,
+        width: int,
+        embed_dim: int | None = None,
+        padding_idx: int = 0,
+        norm: bool = True,
+    ) -> None:
+        super().__init__()
+        if vocabulary_size <= padding_idx:
+            msg = f"vocabulary_size ({vocabulary_size}) must exceed padding_idx ({padding_idx})"
+            raise ValueError(msg)
+        schedule = pack_programs(program, padding_idx=padding_idx)
+        self.width: int = width
+        self.embed_dim: int = width if embed_dim is None else embed_dim
+        self.vocabulary_size: int = vocabulary_size
+        self.padding_idx: int = padding_idx
+        self.sizes: tuple[int, ...] = schedule.sizes
+        self.program: Tensor
+        self.packed_tokens: Tensor
+        self.restore_order: Tensor
+        self.register_buffer("program", program.detach().clone().to(dtype=torch.int64), persistent=False)
+        self.register_buffer("packed_tokens", schedule.packed_tokens, persistent=False)
+        self.register_buffer("restore_order", schedule.restore, persistent=False)
+        self.token_embedding: nn.Embedding = nn.Embedding(vocabulary_size, self.embed_dim, padding_idx=padding_idx)
+        self.encoder: nn.GRU = nn.GRU(self.embed_dim, width, num_layers=1)
+        self.norm: nn.LayerNorm | None = nn.LayerNorm(width) if norm else None
+
+    @property
+    def cards(self) -> int:
+        return int(self.program.shape[0])
+
+    @property
+    def device(self) -> torch.device:
+        return self.packed_tokens.device
+
+    def encode_catalog(self) -> Tensor:
+        tokens = self.token_embedding(self.packed_tokens)
+        steps = self.sizes
+        chunk = len(steps) if tokens.device.type == "mps" else _CHUNK_STEPS
+        state: Tensor | None = None
+        finished: list[Tensor] = []
+        offset = 0
+        for start in range(0, len(steps), chunk):
+            batch_sizes = steps[start : start + chunk]
+            count = sum(batch_sizes)
+            data = tokens[offset : offset + count]
+            offset += count
+            _, state = packed_gru(
+                self.encoder,
+                data,
+                sizes=batch_sizes,
+                initial=None if state is None else state[: batch_sizes[0]],
+            )
+            remaining = steps[start + chunk] if start + chunk < len(steps) else 0
+            finished.append(state[remaining:])
+        encoded = torch.cat(finished[::-1], dim=0)[self.restore_order]
+        return encoded if self.norm is None else self.norm(encoded)
+
+    @override
+    def forward(self, cards: Tensor) -> Tensor:
+        table = self.encode_catalog()
+        if table.is_cuda and torch.is_grad_enabled() and table.requires_grad:
+            return functional.embedding(cards, table)
+        return table[cards]
+
+    def freeze(self) -> CardTable:
+        with torch.no_grad():
+            return CardTable(self.encode_catalog())

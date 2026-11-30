@@ -360,9 +360,23 @@ def infer_belief_state(
     )
 
 
+def _freeze_embedding_for_checkpoint(model: BeliefNet) -> tuple[Tensor | None, dict[str, Tensor]]:
+    raw_state = model.state_dict()
+    if model.embedding is None:
+        return None, raw_state
+    if isinstance(model.embedding, CardTable):
+        return model.embedding.table.detach().cpu(), raw_state
+    with torch.no_grad():
+        card_ids = torch.arange(model.embedding.cards, device=model.embedding.device, dtype=torch.int64)
+        frozen = model.embedding(card_ids).detach().cpu()
+    cleaned = {k: v for k, v in raw_state.items() if not k.startswith("embedding.")}
+    cleaned["embedding.table"] = frozen
+    return frozen, cleaned
+
+
 def save_belief_net(path: Path, model: BeliefNet) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    card_table = model.embedding.table.detach().cpu() if isinstance(model.embedding, CardTable) else None
+    card_table, state_dict = _freeze_embedding_for_checkpoint(model)
     payload: dict[str, object] = {
         "signal_dim": model.signal_dim,
         "hidden_dim": model.hidden_dim,
@@ -371,7 +385,7 @@ def save_belief_net(path: Path, model: BeliefNet) -> None:
         "history_layers": model.history_layers,
         "history_heads": model.history_heads,
         "card_table": card_table,
-        "state_dict": model.state_dict(),
+        "state_dict": state_dict,
     }
     tmp_path = path.with_suffix(f"{path.suffix}.tmp")
     torch.save(payload, tmp_path)
