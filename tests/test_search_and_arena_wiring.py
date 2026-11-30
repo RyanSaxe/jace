@@ -5,9 +5,9 @@ import managym
 import pytest
 import torch
 from manabot.backends.torch.checkpoint import save_checkpoint
-from managym.enums import ZoneEnum
+from managym.enums import ActionSpaceEnum, ZoneEnum
 
-from jace.belief import BeliefOverride, BeliefState, fit_format_prior
+from jace.belief import BeliefOverride, fit_format_prior
 from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks
 from jace.eval.arena import (
@@ -46,6 +46,17 @@ def _advance_to_branchable_priority(
         if term or trunc:
             break
     return env, obs
+
+
+def _advance_to_priority(env: managym.Env, obs: managym.Observation) -> tuple[managym.Env, managym.Observation]:
+    cur_env, cur_obs = env.clone_env(), obs
+    for _ in range(20):
+        if int(cur_obs.action_space.action_space_type) == int(ActionSpaceEnum.PRIORITY):
+            break
+        cur_obs, _, done, trunc, _ = cur_env.step(0)
+        if done or trunc:
+            break
+    return cur_env, cur_obs
 
 
 def test_sample_opponent_worlds_respects_closed_decklists_dynamic_hand_and_overrides() -> None:
@@ -92,22 +103,21 @@ def test_sample_opponent_worlds_respects_closed_decklists_dynamic_hand_and_overr
         assert snap.get(pin_card, 0) >= 1
         assert snap.get(exclude_card, 0) == 0
 
-    # Verify dynamic hand sizes strictly above 7 cards (no 7-card cap).
-    big_hand_size = 9
-    deck_scale = float(big_hand_size + opp_lib_size) / max(1.0, float(belief.deck_copies.sum()))
-    hand_scale = float(big_hand_size) / max(1.0, float(belief.hand_probs.sum()))
-    big_belief = BeliefState(
-        card_names=belief.card_names,
-        deck_copies=belief.deck_copies * deck_scale,
-        hand_probs=belief.hand_probs * hand_scale,
-        opp_hand_size=big_hand_size,
-        opp_library_size=opp_lib_size,
-        prior_backend=belief.prior_backend,
-    )
-    big_worlds = sample_opponent_worlds(env, big_belief, opp_seat=opp_seat, k=2, seed=99)
+    # Verify dynamic hand sizes strictly above 7 cards (no 7-card cap) on a real >7-card Priority state.
+    big_env, big_obs = _advance_to_priority(env, obs)
+    big_hero, big_opp = int(big_obs.agent.player_index), int(big_obs.opponent.player_index)
+    big_opp_deck = deal.deck_a if big_opp == 0 else deal.deck_b
+    basic_in_opp = next(name for name in big_opp_deck if name in {"Plains", "Island", "Swamp", "Mountain", "Forest"})
+    while int(big_obs.opponent.zone_counts[int(ZoneEnum.HAND)]) <= 7:
+        big_env.scenario_force_card_in_hand(big_opp, basic_in_opp)
+        big_obs = big_env.scenario_refresh()
+    big_hand_size = int(big_obs.opponent.zone_counts[int(ZoneEnum.HAND)])
+    assert big_hand_size > 7
+    big_belief, _ = build_belief_from_obs(big_obs, prior=prior, hero_seat=big_hero, prior_only=True)
+    big_worlds = sample_opponent_worlds(big_env, big_belief, opp_seat=big_opp, k=2, seed=99)
     assert len(big_worlds) == 2
     for world in big_worlds:
-        assert sum(world.hand_snapshot(opp_seat).cards.values()) == big_hand_size
+        assert sum(world.hand_snapshot(big_opp).cards.values()) == big_hand_size
 
     # Over-pinning beyond opp_hand_size must raise ValueError.
     over_pinned = BeliefOverride(pinned_in_hand={pin_card: opp_hand_size + 1})
@@ -274,7 +284,7 @@ def test_arena_match_wired_search_and_cli_sweep(tmp_path: Path) -> None:
     assert len({r.match_id for r in sweep_records}) == 2
 
 
-def test_sample_opponent_worlds_preserves_graveyard_and_warns_on_unmaterialized_pin() -> None:
+def test_sample_opponent_worlds_materializes_absent_card_and_preserves_graveyard() -> None:
     deal = build_deals(elemental_decks(), count=1, seed=42, decklists="closed")[0]
     env = managym.Env(seed=deal.seed, skip_trivial=True)
     obs, _ = env.reset(deal.game_setup(swapped=False))
@@ -294,7 +304,8 @@ def test_sample_opponent_worlds_preserves_graveyard_and_warns_on_unmaterialized_
     prior = fit_arena_format_prior(format_id="elemental-test")
     belief, revealed = build_belief_from_obs(obs, prior=prior, hero_seat=hero_seat, prior_only=True)
 
-    # Pin a card known to be absent from opp's library (e.g. a card from another deck or graveyard-only copy).
+    # Pin a format-legal card ABSENT from the opponent's true closed deck: 0.2.7 hypothesize_decklist
+    # materializes it cleanly in hidden hand while preserving public zones like graveyard.
     opp_deck = deal.deck_a if opp_seat == 0 else deal.deck_b
     absent_card = next(name for name in prior.card_names if name not in opp_deck)
     missing: set[str] = set()
@@ -308,11 +319,60 @@ def test_sample_opponent_worlds_preserves_graveyard_and_warns_on_unmaterialized_
         overrides=BeliefOverride(pinned_in_hand={absent_card: 1}),
         unmaterialized_pins=missing,
     )
-    assert absent_card in missing
+    assert missing == set()
     for world in worlds:
+        assert world.hand_snapshot(opp_seat).cards.get(absent_card, 0) >= 1
         w_obs = world.observation_for_player(hero_seat)
         opp_gy_after = [str(c.characteristics.name) for c in w_obs.opponent_cards if int(c.zone) == gy_zone]
         assert sorted(opp_gy_after) == sorted(opp_gy_before)
+
+    # On an open-decklist game, pinning a card absent from the disclosed deck still reports unmaterialized_pins.
+    open_deal = build_deals(elemental_decks()[:2], count=1, seed=11, decklists="open")[0]
+    open_env, open_obs = _advance_to_branchable_priority(open_deal)
+    open_hero, open_opp = int(open_obs.agent.player_index), int(open_obs.opponent.player_index)
+    open_belief, open_rev = build_belief_from_obs(open_obs, prior=prior, hero_seat=open_hero, prior_only=True)
+    open_opp_deck = open_deal.deck_a if open_opp == 0 else open_deal.deck_b
+    open_absent = next(name for name in prior.card_names if name not in open_opp_deck)
+    open_missing: set[str] = set()
+    sample_opponent_worlds(
+        open_env,
+        open_belief,
+        opp_seat=open_opp,
+        k=1,
+        seed=77,
+        revealed_counts=open_rev,
+        overrides=BeliefOverride(pinned_in_hand={open_absent: 1}),
+        unmaterialized_pins=open_missing,
+    )
+    assert open_absent in open_missing
+
+
+def test_live_rng_reseeding_and_closed_library_shuffle_diverge_across_seeds() -> None:
+    deal = build_deals(elemental_decks()[:2], count=1, seed=11, decklists="closed")[0]
+    env, _obs = _advance_to_branchable_priority(deal)
+    snap = env.snapshot()
+    r1 = snap.restore(managym.RestoreOptions.exact(reseed=101))
+    r2 = snap.restore(managym.RestoreOptions.exact(reseed=202))
+    assert r1.snapshot().state_digest != r2.snapshot().state_digest
+
+    def _trace_hands(branch_env: managym.Env) -> list[tuple[dict[str, int], dict[str, int]]]:
+        heuristic = managym.Heuristic()
+        seat = branch_env.current_agent_index()
+        assert seat is not None
+        cur_obs = branch_env.observation_for_player(int(seat))
+        trace: list[tuple[dict[str, int], dict[str, int]]] = []
+        for _ in range(16):
+            if branch_env.is_game_over():
+                break
+            trace.append((dict(branch_env.hand_snapshot(0).cards), dict(branch_env.hand_snapshot(1).cards)))
+            cur_obs, _, done, trunc, _ = branch_env.step(int(heuristic.select_action(cur_obs)))
+            if done or trunc:
+                break
+        return trace
+
+    s1 = snap.restore(managym.RestoreOptions.shuffle_libraries(seed=101))
+    s2 = snap.restore(managym.RestoreOptions.shuffle_libraries(seed=202))
+    assert _trace_hands(s1) != _trace_hands(s2)
 
 
 def test_fit_format_prior_roundtrip_smoke() -> None:

@@ -4,25 +4,26 @@ Samples opponent hidden hands from public-observation `BeliefState`
 distributions and evaluates legal root actions across paired CRN worlds in one
 wide batched forward pass per ply.
 
-Engine boundary (`managym 0.2.6`): `env.determinize()` rejects closed-decklist
-environments and `scenario_force_card_in_hand()` moves existing copies from the
-opponent's instantiated library (or graveyard) without creating absent card
-definitions. `_materialize_world` strictly guards the opponent's public
-graveyard (never pulling graveyard cards into hand), auto-pins any publicly
-revealed opponent hand cards at 100% probability before sampling remaining hidden
-slots over available library copies, and surfaces explicit warnings whenever a
-pinned counterfactual card cannot be materialized in the instantiated decklist.
+Uses `managym 0.2.7` viewer-safe decklist hypothesis and hand materialization:
+on closed-decklist games, `_materialize_world` builds a format-legal proposed
+opponent `Deck` from `env.known_decklist(viewer)` + belief samples + pinned
+counterfactuals (including cards absent from the opponent's true deck), calls
+`env.hypothesize_decklist(known, proposed, seed)` to rewrite hidden zones and
+reseed live RNG, and places the sampled hidden hand via
+`branch.materialize_sampled_hand(...)`. On open-decklist games, it samples
+directly from `env.hidden_hand_constraints_json(viewer)` without touching
+public zones. Per-action branches reseed live RNG via
+`world.snapshot().restore(RestoreOptions.exact(reseed=...))`.
 """
 
 from __future__ import annotations
 
-import contextlib
-import math
 import random
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
+import managym
 import torch
 from managym.enums import ZoneEnum
 
@@ -44,11 +45,11 @@ from jace.forks._search_select import (
     _select_action,
     _should_expand_probe,
 )
+from jace.forks._worlds import extract_revealed_hand_cards, materialize_world
 from jace.forks.batch import (
     batched_eval,
     engine_error_types,
     hero_win_prob,
-    safe_clone,
     safe_step,
     terminal_score,
 )
@@ -56,7 +57,6 @@ from jace.forks.batch import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    import managym
     from torch import Tensor
 
     from jace.manabot_seam import ObservationSpace, PolicyInference
@@ -73,7 +73,6 @@ __all__ = (
 
 _WORLD_STRIDE = 9973
 _BRANCH_MULT = 1_000_003
-_REFILL_FACTOR = 8
 _COLORS = 5
 _TURN_SCALE = 20.0
 _PHASE_SCALE = 10.0
@@ -188,29 +187,6 @@ def _prior_only_belief(
     return BeliefState(card_names, deck, deck * (float(hand_sz) / float(unseen)), hand_sz, lib_sz, backend_name)
 
 
-class _HandCardObs(Protocol):
-    @property
-    def agent(self) -> object: ...
-    @property
-    def agent_cards(self) -> Sequence[object]: ...
-    @property
-    def opponent_cards(self) -> Sequence[object]: ...
-
-
-def extract_revealed_hand_cards(obs: _HandCardObs, *, hero_seat: int) -> dict[str, int]:
-    agent_idx = int(getattr(obs.agent, "player_index", -1))
-    cards = obs.opponent_cards if agent_idx == hero_seat else obs.agent_cards
-    hand_zone = int(ZoneEnum.HAND)
-    counts: dict[str, int] = {}
-    for card in cards:
-        if not bool(getattr(card, "is_token", False)) and int(getattr(card, "zone", -1)) == hand_zone:
-            chars = getattr(card, "characteristics", None)
-            name = str(getattr(chars, "name", ""))
-            if name:
-                counts[name] = counts.get(name, 0) + 1
-    return counts
-
-
 def _merge_revealed_hand_override(
     obs: managym.Observation, *, hero_seat: int, overrides: BeliefOverride | None
 ) -> BeliefOverride | None:
@@ -277,158 +253,6 @@ def build_belief_from_obs(
     return state, revealed
 
 
-def _opp_graveyard_counts(env: managym.Env, *, opp_seat: int) -> dict[str, int]:
-    viewer = 1 - opp_seat
-    obs = env.observation_for_player(viewer)
-    gy_zone = int(ZoneEnum.GRAVEYARD)
-    counts: dict[str, int] = {}
-    for card in obs.opponent_cards:
-        if not bool(card.is_token) and int(card.zone) == gy_zone:
-            name = str(card.characteristics.name)
-            counts[name] = counts.get(name, 0) + 1
-    return counts
-
-
-def _sample_hand_cards(
-    belief: BeliefState, *, overrides: BeliefOverride | None, rng: random.Random
-) -> tuple[list[str], list[str], list[tuple[str, float]]]:
-    excluded = overrides.excluded_cards if overrides is not None else frozenset()
-    pinned_map = overrides.pinned_in_hand if overrides is not None else {}
-    pinned = [n for n, c in sorted(pinned_map.items()) for _ in range(c)]
-    probs = belief.hand_probs.detach().cpu().tolist()
-    copies = belief.deck_copies.detach().cpu().tolist()
-    entries = [
-        (n, float(p), max(0, max(1, math.ceil(float(q))) - pinned_map.get(n, 0)))
-        for n, p, q in zip(belief.card_names, probs, copies, strict=True)
-        if n not in excluded and float(p) > 0.0
-    ]
-    names, weights, avail = [e[0] for e in entries], [e[1] for e in entries], [e[2] for e in entries]
-    drawn: list[str] = []
-    for _ in range(max(0, int(belief.opp_hand_size) - len(pinned))):
-        if not names:
-            break
-        active = [w if c > 0 else 0.0 for w, c in zip(weights, avail, strict=True)]
-        idx = rng.choices(range(len(names)), weights=active if sum(active) > 0.0 else weights, k=1)[0]
-        avail[idx] = max(0, avail[idx] - 1)
-        drawn.append(names[idx])
-    return pinned, drawn, list(zip(names, weights, strict=True))
-
-
-def _try_force_from_library(
-    clone: managym.Env,
-    name: str,
-    *,
-    opp_seat: int,
-    gy_counts: dict[str, int],
-    errors: tuple[type[BaseException], ...],
-) -> tuple[managym.Env, bool]:
-    min_gy = gy_counts.get(name, 0)
-    backup = clone.clone_env() if min_gy > 0 else None
-    try:
-        clone.scenario_force_card_in_hand(opp_seat, name)
-    except errors:
-        return clone, False
-    if backup is not None:
-        after_gy = _opp_graveyard_counts(clone, opp_seat=opp_seat).get(name, 0)
-        if after_gy < min_gy:
-            return backup, False
-    return clone, True
-
-
-def _refill_slots(
-    clone: managym.Env,
-    pool: Sequence[tuple[str, float]],
-    *,
-    opp_seat: int,
-    gy_counts: dict[str, int],
-    needed: int,
-    failed: set[str],
-    rng: random.Random,
-    errors: tuple[type[BaseException], ...],
-) -> managym.Env:
-    rem = [(n, w) for n, w in pool if n not in failed and w > 0.0]
-    placed = 0
-    for _ in range(max(len(rem), needed * _REFILL_FACTOR)):
-        if placed >= needed or not rem:
-            break
-        name = rem[rng.choices(range(len(rem)), weights=[w for _, w in rem], k=1)[0]][0]
-        clone, ok = _try_force_from_library(clone, name, opp_seat=opp_seat, gy_counts=gy_counts, errors=errors)
-        if ok:
-            placed += 1
-        else:
-            failed.add(name)
-            rem = [item for item in rem if item[0] != name]
-    return clone
-
-
-def _place_cards(
-    clone: managym.Env,
-    cards: Sequence[str],
-    *,
-    opp_seat: int,
-    gy_counts: dict[str, int],
-    failed: set[str],
-    errors: tuple[type[BaseException], ...],
-    missing_out: set[str] | None = None,
-) -> tuple[managym.Env, int]:
-    placed = 0
-    for name in cards:
-        if name not in failed:
-            clone, ok = _try_force_from_library(clone, name, opp_seat=opp_seat, gy_counts=gy_counts, errors=errors)
-            if ok:
-                placed += 1
-                continue
-            failed.add(name)
-        if missing_out is not None:
-            missing_out.add(name)
-    return clone, placed
-
-
-def _materialize_world(
-    env: managym.Env,
-    belief: BeliefState,
-    *,
-    opp_seat: int,
-    gy_counts: dict[str, int],
-    overrides: BeliefOverride | None,
-    world_seed: int,
-    unmaterialized_pins: set[str],
-) -> managym.Env:
-    rng = random.Random(world_seed)
-    pinned, drawn, pool = _sample_hand_cards(belief, overrides=overrides, rng=rng)
-    clone, errors = env.clone_env(), engine_error_types()
-    clone.scenario_clear_hand(opp_seat)
-    failed: set[str] = set()
-    clone, placed_pins = _place_cards(
-        clone,
-        pinned,
-        opp_seat=opp_seat,
-        gy_counts=gy_counts,
-        failed=failed,
-        errors=errors,
-        missing_out=unmaterialized_pins,
-    )
-    clone, placed_drawn = _place_cards(
-        clone, drawn, opp_seat=opp_seat, gy_counts=gy_counts, failed=failed, errors=errors
-    )
-    placed = placed_pins + placed_drawn
-    if placed < belief.opp_hand_size:
-        clone = _refill_slots(
-            clone,
-            pool,
-            opp_seat=opp_seat,
-            gy_counts=gy_counts,
-            needed=belief.opp_hand_size - placed,
-            failed=failed,
-            rng=rng,
-            errors=errors,
-        )
-    with contextlib.suppress(*errors):
-        clone.scenario_refresh()
-    clone.set_seed(world_seed)
-    return clone
-
-
 def sample_opponent_worlds(
     env: managym.Env,
     belief: BeliefState,
@@ -449,14 +273,12 @@ def sample_opponent_worlds(
             revealed_counts if revealed_counts is not None else torch.zeros(len(belief.card_names), dtype=torch.float32)
         )
         eff = project_belief_overrides(belief, (overrides,), revealed_counts=rev, copy_limits=copy_limits)
-    gy_counts = _opp_graveyard_counts(env, opp_seat=opp_seat)
     missing_pins = unmaterialized_pins if unmaterialized_pins is not None else set()
     return [
-        _materialize_world(
+        materialize_world(
             env,
             eff,
             opp_seat=opp_seat,
-            gy_counts=gy_counts,
             overrides=overrides,
             world_seed=seed + (world_offset + w) * _WORLD_STRIDE,
             unmaterialized_pins=missing_pins,
@@ -465,16 +287,23 @@ def sample_opponent_worlds(
     ]
 
 
+def _safe_restore_reseed(snap: managym.GameSnapshot, *, reseed: int) -> managym.Env | None:
+    try:
+        return snap.restore(managym.RestoreOptions.exact(reseed=reseed))
+    except engine_error_types():
+        return None
+
+
 def _spawn_branches(
     worlds: Sequence[managym.Env], *, num_actions: int, hero_idx: int, seed: int, world_offset: int = 0
 ) -> list[_SearchBranch]:
     branches: list[_SearchBranch] = []
     for w_idx, world_env in enumerate(worlds):
         pseed = seed * _BRANCH_MULT + (world_offset + w_idx) * _WORLD_STRIDE
+        snap = world_env.snapshot()
         for a_idx in range(num_actions):
-            b_env = safe_clone(world_env)
+            b_env = _safe_restore_reseed(snap, reseed=pseed)
             if b_env is not None:
-                b_env.set_seed(pseed)
                 nobs, done, failed = safe_step(b_env, a_idx)
                 br = _SearchBranch(
                     world_offset + w_idx, a_idx, hero_idx, b_env, nobs, random.Random(pseed), done, failed, 1
@@ -518,7 +347,7 @@ def format_pin_materialization_warnings(unmaterialized_pins: set[str]) -> tuple[
     if not unmaterialized_pins:
         return ()
     names = ", ".join(sorted(unmaterialized_pins))
-    prefix = "Could not materialize pinned card(s) absent from the instantiated opponent library in managym 0.2.6"
+    prefix = "Could not materialize pinned card(s) under the current decklist constraints"
     return (f"{prefix}: {names}.",)
 
 

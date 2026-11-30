@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import managym
 from managym.enums import ActionSpaceEnum
 
 from jace.eval.players import is_registered_player, open_player
@@ -28,8 +29,6 @@ from jace.studio.replay import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import managym
 
     from jace.studio.index import GameRecordSummary, StudioIndex
     from jace.studio.inference import InferenceEngine
@@ -88,20 +87,17 @@ def _select_action_indices(num_actions: int, requested: list[int] | None) -> lis
     return selected
 
 
-def _determinize_branch(
-    branch_env: managym.Env,
+def _restore_playout_branch(
+    snap: managym.GameSnapshot,
     *,
     deal_seed: int,
     acting_seat: int,
     step_errors: tuple[type[BaseException], ...],
-) -> None:
+) -> managym.Env:
     try:
-        branch_env.determinize(deal_seed, acting_seat)
+        return snap.restore(managym.RestoreOptions.determinize(viewer=acting_seat, seed=deal_seed))
     except step_errors:
-        try:
-            branch_env.set_seed(deal_seed)
-        except step_errors:
-            return
+        return snap.restore(managym.RestoreOptions.shuffle_libraries(seed=deal_seed))
 
 
 def _spawn_playout_branches(
@@ -114,12 +110,14 @@ def _spawn_playout_branches(
     seed: int,
 ) -> list[_PlayoutBranch]:
     step_errors = engine_step_errors()
+    snap = env.snapshot()
     branches: list[_PlayoutBranch] = []
     for deal_idx in range(batch_offset, batch_offset + deals):
         deal_seed = seed * 1_000_003 + deal_idx * 9973
         for action_idx in action_indices:
-            cloned = env.clone_env()
-            _determinize_branch(cloned, deal_seed=deal_seed, acting_seat=acting_seat, step_errors=step_errors)
+            cloned = _restore_playout_branch(
+                snap, deal_seed=deal_seed, acting_seat=acting_seat, step_errors=step_errors
+            )
             errored = False
             try:
                 next_obs, _, done, truncated, _ = cloned.step(action_idx)

@@ -202,7 +202,7 @@ wheels = [
 
 [[package]]
 name = "etude-sdk"
-version = "0.4.7"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
@@ -211,9 +211,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c9/af/81e27556aa9ce85db7e32892a8882169146cea7c965b225e8ee9f453ef5d/etude_sdk-0.4.7.tar.gz", hash = "sha256:811a59dd42d503d1b3a9ffe5401428d24b130457bc17b281c4f473c096914ef7", size = 1208094, upload-time = "2026-11-25T02:19:08.295Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4a/35/8c5f0890aea6eff42bd970e716b669105480273fa0ca0a7955c760cc376a/etude_sdk-0.5.0.tar.gz", hash = "sha256:2a84d858f21716bc1f324df59f745b57f7d66baa4745927298e3c2964ba01ce8", size = 1288309, upload-time = "2026-11-28T19:17:42.818Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cd/76/ed4060613ae94398e203bddd3eedb1273d5f46eed18192f2507609c2df59/etude_sdk-0.4.7-py3-none-any.whl", hash = "sha256:0150663d61731b45f16558b0b94c5d75d82b485167672b9c681206db70c3e3b7", size = 728799, upload-time = "2026-11-25T02:19:06.908Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/c6/386ffaee6d7da1fc01e0ebfc406de694156d7af9c6c56c57ed0cc334713f/etude_sdk-0.5.0-py3-none-any.whl", hash = "sha256:1b5daae5becde79b172aa39e697861cde9964180fb14474938200fd99a49de6c", size = 751349, upload-time = "2026-11-28T19:17:41.248Z" },
 ]
 
 [[package]]
@@ -385,8 +385,8 @@ requires-dist = [
     { name = "duckdb", marker = "extra == 'studio'", specifier = ">=2.0.1" },
     { name = "fastapi", marker = "extra == 'studio'", specifier = ">=0.165.0" },
     { name = "httpx", marker = "extra == 'studio'", specifier = ">=0.28.1" },
-    { name = "manabot", specifier = ">=0.2.6" },
-    { name = "managym", extras = ["academy"], specifier = ">=0.2.6" },
+    { name = "manabot", specifier = ">=0.2.7" },
+    { name = "managym", extras = ["academy"], specifier = ">=0.2.7" },
     { name = "numpy", specifier = ">=2" },
     { name = "pyarrow", marker = "extra == 'studio'", specifier = ">=26.0.1" },
     { name = "spells-mtg", specifier = ">=0.18" },
@@ -416,7 +416,7 @@ wheels = [
 
 [[package]]
 name = "manabot"
-version = "0.2.6"
+version = "0.2.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cloudpickle" },
@@ -429,23 +429,23 @@ dependencies = [
     { name = "torch" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ac/21/144d511c0bd40e3ae3ee2887929a975a79d1e88576b5ee1eb8366dcf2204/manabot-0.2.6.tar.gz", hash = "sha256:7680febcfe52c3c213fb577a3077f5e56dfc8db8e5e11a3deb872c5364034389", size = 890208, upload-time = "2026-11-25T07:44:33.216Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8f/a9/d9761eb284f2a3f8ddf17650c745a5a246e7f72c1152b118bf9b73ae0817/manabot-0.2.7.tar.gz", hash = "sha256:207bd5461c02bac7966d63244aaa395684a23c46f50a1e29d339f8136ac048ad", size = 924435, upload-time = "2026-11-29T23:41:06.28Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b5/74/5d63236c1ad2b837cbd64b27c2c17475323a6a3a45186230270e33b05f27/manabot-0.2.6-py3-none-any.whl", hash = "sha256:398e370cdd0ac618bf26260d9b4694b4a86b35c261073574c8789eaf7f0cfc11", size = 1047361, upload-time = "2026-11-25T07:44:31.438Z" },
+    { url = "https://files.pythonhosted.org/packages/93/17/66cd25977167a3c6960f831db8fc4e7e30668024fb882a276c8c984c5f66/manabot-0.2.7-py3-none-any.whl", hash = "sha256:64ae9f9f9136cffef996b0549da69198e0b41fc8d2ed09cc59b5322a5c91c0cc", size = 1083290, upload-time = "2026-11-29T23:41:04.745Z" },
 ]
 
 [[package]]
 name = "managym"
-version = "0.2.6"
+version = "0.2.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a5/c3/002feb80de4b119491571696d6b8670a7df758a32c1be8bb40f057e9038d/managym-0.2.6.tar.gz", hash = "sha256:50683ca511bd92b7facb98868a18d891af146f9456eb64bcc5c39099fd443ee7", size = 3000185, upload-time = "2026-11-25T07:43:34.469Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/0c/f1f3b4ff7c0ce9e3a658bf369dd25808d4ad28575c5d88168b79efe9ba10/managym-0.2.7.tar.gz", hash = "sha256:5d9d07df6733f5ba8d4fa1a7fc44337daca4bca557ff4b1d0ef92686263eb9b8", size = 3629267, upload-time = "2026-11-29T23:40:16.01Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/64/40142157b23927d2a457f360784ef44087a8216bf4b3ba2d747bab21e761/managym-0.2.6-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:326e7e25e2211e905350bc5e76a3dbd83d411a8ea31c248dc563eeb59014a230", size = 8254468, upload-time = "2026-11-25T07:43:30.812Z" },
-    { url = "https://files.pythonhosted.org/packages/65/2d/fb54edb83280c8a21e6c3dbaf165ee255e1860b9088e2cc5b966210494ec/managym-0.2.6-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:1f832f1ff00147b0e4fba8378748206c78eea6ec155e05013c4207ba7700faf1", size = 8735219, upload-time = "2026-11-25T07:43:32.534Z" },
+    { url = "https://files.pythonhosted.org/packages/56/2a/8b898af7fce03db0863fc9ed31763c1a4d5bacf9de0e731f6662c89336cf/managym-0.2.7-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:bb8ad84f00b5d2adc7ee51fce942d74997e69fef2aa1dce8417e39ab6154fee4", size = 10147464, upload-time = "2026-11-29T23:40:11.43Z" },
+    { url = "https://files.pythonhosted.org/packages/78/0a/f89e4e9151d8a9d12d78bc2c3d7d46501f4ee952d2c65593fa1b5990dd3d/managym-0.2.7-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:85811286682319f3f06baf7efd314055c72a34af010a92724a02ff5f2d6715a5", size = 10715390, upload-time = "2026-11-29T23:40:13.728Z" },
 ]
 
 [package.optional-dependencies]
