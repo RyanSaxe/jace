@@ -94,14 +94,17 @@ uv run --extra studio python -m jace.studio --runs-dir ../jace-runs
 
 ## Google Colab GPUs
 
-`scripts/colab_run.py` provisions a Colab VM via
-`uvx --from google-colab-cli colab`, uploads `decks.pt` and resume files
-(chunked and SHA-256 verified over 48 MiB), bootstraps `uv` over SSH, and
-launches `jace.train.full_data` under `nohup`. On CUDA runtimes,
-`jace.train.full_data` defaults `--precision auto` to `bf16` and enables
-`--live-tokens` automatically (with `--stream-norm` and `--focus-film` available
-as architecture flags). A tunnel-free `colab exec` loop polls every 5 minutes
-(avoiding the 3-hour idle timeout), syncs `metrics.jsonl`, `config.json`, and
+`scripts/colab_run.py` provisions (or attaches to via `--reuse-session`) a Colab
+VM via `uvx --from google-colab-cli colab`, streams large uploads (`> 8 MiB`,
+such as `decks.pt`) compressed over `colab ssh` stdin with SHA-256 verification
+(falling back to chunked `colab upload`), bootstraps `uv` over SSH, and launches
+`jace.train.full_data` detached via `colab exec` so SSH tunnels never hang.
+`--high-mem` is automatically omitted on `A100`, `G4`, and `H100` where Colab
+rejects `shape=hm`. On CUDA runtimes, `jace.train.full_data` defaults
+`--precision auto` to `bf16` and enables `--live-tokens` automatically (with
+`--stream-norm` and `--focus-film` available as architecture flags). A
+tunnel-free `colab exec` loop polls every 5 minutes (avoiding the 3-hour idle
+timeout), syncs `metrics.jsonl`, `config.json`, and
 `checkpoints/resume-state.pt` every `--sync-interval-s`, and stops the VM unless
 `--keep-vm` is set. Arguments after `--` forward to `jace.train.full_data`.
 
@@ -110,6 +113,7 @@ as architecture flags). A tunnel-free `colab exec` loop polls every 5 minutes
 uv run scripts/colab_run.py \
   --session tla-colab \
   --gpu L4 \
+  --keep-vm \
   --decks-path ../jace-runs/data/decks.pt \
   --backup-dir ../jace-runs/colab/tla-self-play \
   --run-id tla-self-play \
@@ -118,14 +122,12 @@ uv run scripts/colab_run.py \
   --updates 600 \
   --curriculum-stages 90:0,180:200,347:400
 
-# Resume on a fresh VM from --backup-dir
+# Attach to a warm VM (skips provisioning and unchanged decks.pt upload)
 uv run scripts/colab_run.py \
-  --session tla-colab-resume \
-  --gpu L4 \
+  --reuse-session tla-colab \
   --decks-path ../jace-runs/data/decks.pt \
-  --backup-dir ../jace-runs/colab/tla-self-play \
-  --resume-from ../jace-runs/colab/tla-self-play \
-  --run-id tla-self-play \
+  --backup-dir ../jace-runs/colab/tla-self-play-2 \
+  --run-id tla-self-play-2 \
   -- \
   --updates 1000
 ```

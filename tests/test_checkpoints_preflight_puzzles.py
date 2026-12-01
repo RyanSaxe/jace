@@ -62,12 +62,15 @@ class _FakeRunner:
         *,
         check: bool = True,
         input_text: str | None = None,
+        input_bytes: bytes | None = None,
         timeout: float | None = None,
     ) -> CommandResult:
-        del check, input_text, timeout
+        del check, input_bytes, timeout
         cmd = tuple(args)
         self.calls.append(cmd)
         if len(cmd) > 4 and cmd[4] == "exec":
+            if input_text and "subprocess.Popen" in input_text:
+                return CommandResult(0, "LAUNCHED pid=10\n")
             return self._exec_responses.pop(0) if self._exec_responses else CommandResult(0, "ALIVE=False EXIT=0\n")
         return CommandResult(0)
 
@@ -343,10 +346,10 @@ def test_colab_run_preflight_first_timeout_and_incremental_snapshot_sync(tmp_pat
         extra_args=("--dense-early-checkpoints", "--updates", "100"),
     )
     script = build_remote_script(cfg)
-    preflight_idx = script.index("--preflight")
-    nohup_idx = script.index("nohup bash -lc")
-    assert preflight_idx < nohup_idx
-    assert "uv run python -m jace.train.full_data" in script[:nohup_idx]
+    assert "uv sync --frozen" in script
+    assert script.index("uv sync --frozen") < script.index("--preflight")
+    assert "uv run python -m jace.train.full_data" in script
+    assert "nohup" not in script
 
     no_pre_cfg = ColabRunConfig(session="s-no", decks_path=decks, backup_dir=backup_dir, run_id="r")
     assert "--preflight" not in build_remote_script(no_pre_cfg)

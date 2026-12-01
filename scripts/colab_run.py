@@ -5,11 +5,12 @@
 # ///
 """Google Colab GPU training launcher with chunked resume, kernel keepalive, and sync.
 
-Provisions a Colab runtime through `uvx --from google-colab-cli colab`, uploads cached
-17Lands decks and optional resume artifacts via `scripts/_colab_remote.py`, bootstraps
-the repository over short-lived SSH, and launches `jace.train.full_data` detached under
-`nohup`. A tunnel-free `colab exec` poll loop keeps the Colab kernel active so the 3-hour
-idle-runtime reaper never fires, syncs `metrics.jsonl`, `config.json`, and
+Provisions (or reuses via `--reuse-session`) a Colab runtime through
+`uvx --from google-colab-cli colab`, uploads cached 17Lands decks and optional resume
+artifacts via `scripts/_colab_remote.py` (streaming large files over gzipped SSH stdin),
+bootstraps the repository over short-lived SSH, and launches `jace.train.full_data`
+detached via `colab exec` so SSH channels never hang. A tunnel-free `colab exec` poll
+loop keeps the Colab kernel active, syncs `metrics.jsonl`, `config.json`, and
 `checkpoints/resume-state.pt` on each sync cadence, and stops the VM in cleanup unless
 `--keep-vm` is set.
 """
@@ -29,6 +30,7 @@ from _colab_remote import (
     COLAB_CMD,
     DEFAULT_EVAL_STALL_TIMEOUT_S,
     DEFAULT_EXPERIMENT,
+    DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES,
     DEFAULT_MAX_STALL_RESTARTS,
     DEFAULT_POLL_INTERVAL_S,
     DEFAULT_REPO_URL,
@@ -36,6 +38,7 @@ from _colab_remote import (
     DEFAULT_SYNC_INTERVAL_S,
     DEFAULT_UPLOAD_CHUNK_BYTES,
     GPU_CHOICES,
+    HIGH_MEM_SUPPORTED_GPUS,
     REMOTE_DECKS_PATH,
     REMOTE_EXEC_TIMEOUT_S,
     RESUME_FILENAME,
@@ -45,12 +48,12 @@ from _colab_remote import (
     CommandRunner,
     GpuKind,
     build_remote_script,
-    build_restart_script,
     extract_int_flag,
     format_dry_run_plan,
     is_checkpoint_artifact,
     is_checkpoint_artifact_name,
     provision_command,
+    remote_launch_code,
     remote_poll_code,
     remote_run_dir,
     sync_metrics_only,
@@ -64,6 +67,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "DEFAULT_EXPERIMENT",
+    "DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES",
     "DEFAULT_MAX_STALL_RESTARTS",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_REPO_URL",
@@ -71,6 +75,7 @@ __all__ = (
     "DEFAULT_SYNC_INTERVAL_S",
     "DEFAULT_UPLOAD_CHUNK_BYTES",
     "GPU_CHOICES",
+    "HIGH_MEM_SUPPORTED_GPUS",
     "ColabRunConfig",
     "CommandResult",
     "CommandRunner",
@@ -78,6 +83,8 @@ __all__ = (
     "build_remote_script",
     "format_dry_run_plan",
     "main",
+    "provision_command",
+    "remote_launch_code",
     "run_colab_training",
 )
 
@@ -98,8 +105,22 @@ def _run_subprocess(
     *,
     check: bool = True,
     input_text: str | None = None,
+    input_bytes: bytes | None = None,
     timeout: float | None = None,
 ) -> CommandResult:
+    if input_text is not None and input_bytes is not None:
+        msg = "cannot pass both input_text and input_bytes"
+        raise ValueError(msg)
+    if input_bytes is not None:
+        completed_bytes = subprocess.run(
+            tuple(args),
+            check=check,
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout,
+        )
+        stdout = completed_bytes.stdout.decode("utf-8", errors="replace") if completed_bytes.stdout else ""
+        return CommandResult(returncode=completed_bytes.returncode, stdout=stdout)
     capture = input_text is not None
     completed = subprocess.run(
         tuple(args),
@@ -112,21 +133,27 @@ def _run_subprocess(
     return CommandResult(returncode=completed.returncode, stdout=completed.stdout or "")
 
 
+def _validate_numeric_settings(cfg: ColabRunConfig) -> None:
+    if cfg.poll_interval_s < 0 or cfg.sync_interval_s < 0:
+        msg = f"intervals must be >= 0, got poll={cfg.poll_interval_s}, sync={cfg.sync_interval_s}"
+        raise ValueError(msg)
+    if cfg.upload_chunk_bytes <= 0 or cfg.gzip_upload_threshold_bytes <= 0:
+        msg = (
+            f"upload thresholds must be > 0, got chunk={cfg.upload_chunk_bytes}, gzip={cfg.gzip_upload_threshold_bytes}"
+        )
+        raise ValueError(msg)
+
+
 def _validate_inputs(cfg: ColabRunConfig) -> None:
     if not cfg.decks_path.is_file():
         msg = f"decks file not found: {cfg.decks_path}"
         raise FileNotFoundError(msg)
-    if cfg.poll_interval_s < 0 or cfg.sync_interval_s < 0:
-        msg = f"intervals must be >= 0, got poll={cfg.poll_interval_s}, sync={cfg.sync_interval_s}"
-        raise ValueError(msg)
-    if cfg.upload_chunk_bytes <= 0:
-        msg = f"upload_chunk_bytes must be > 0, got {cfg.upload_chunk_bytes}"
-        raise ValueError(msg)
     if cfg.resume_from is not None:
         resume_state = cfg.resume_from / "checkpoints" / RESUME_FILENAME
         if not resume_state.is_file():
             msg = f"resume state not found: {resume_state}"
             raise FileNotFoundError(msg)
+    _validate_numeric_settings(cfg)
 
 
 def _parse_remote_exit_code(stdout: str) -> int:
@@ -186,6 +213,29 @@ def _is_in_eval_window(stdout: str, *, eval_every: int) -> bool:
     return update > 0 and update % eval_every == 0
 
 
+def _launch_remote_training(
+    cfg: ColabRunConfig,
+    *,
+    runner: CommandRunner,
+    force_resume: bool = False,
+    seed_offset: int = 0,
+    append_log: bool = False,
+    kill_existing: bool = False,
+) -> None:
+    launch_code = remote_launch_code(
+        cfg,
+        force_resume=force_resume,
+        seed_offset=seed_offset,
+        append_log=append_log,
+        kill_existing=kill_existing,
+    )
+    exec_cmd = (*COLAB_CMD, "exec", "-s", cfg.session, "--timeout", str(REMOTE_EXEC_TIMEOUT_S))
+    result = runner(exec_cmd, check=True, input_text=launch_code, timeout=_EXEC_TIMEOUT_S)
+    if result.stdout:
+        sys.stdout.write(result.stdout if result.stdout.endswith("\n") else f"{result.stdout}\n")
+        sys.stdout.flush()
+
+
 def _restart_stalled_training(
     cfg: ColabRunConfig,
     *,
@@ -199,9 +249,14 @@ def _restart_stalled_training(
         cfg.max_stall_restarts,
     )
     sync_metrics_only(cfg, remote_run_dir_path=remote_run_dir_path, runner=runner)
-    restart_script = build_restart_script(cfg, seed_offset=restart_idx * 1000)
-    ssh_cmd = (*COLAB_CMD, "ssh", "-s", cfg.session, "--", "bash", "-lc", restart_script)
-    runner(ssh_cmd, check=True, timeout=_SETUP_TIMEOUT_S)
+    _launch_remote_training(
+        cfg,
+        runner=runner,
+        force_resume=True,
+        seed_offset=restart_idx * 1000,
+        append_log=True,
+        kill_existing=True,
+    )
 
 
 @dataclass(slots=True)
@@ -306,11 +361,22 @@ def run_colab_training(
         active_runner(provision_command(cfg), check=True, timeout=_PROVISION_TIMEOUT_S)
 
     try:
-        if not cfg.reuse_session:
-            upload_file(cfg, local_path=cfg.decks_path, remote_path=REMOTE_DECKS_PATH, runner=active_runner)
-            upload_resume_files(cfg, remote_run_dir_path=run_dir, runner=active_runner)
+        upload_file(
+            cfg,
+            local_path=cfg.decks_path,
+            remote_path=REMOTE_DECKS_PATH,
+            runner=active_runner,
+            skip_if_unchanged=cfg.reuse_session,
+        )
+        upload_resume_files(
+            cfg,
+            remote_run_dir_path=run_dir,
+            runner=active_runner,
+            skip_if_unchanged=cfg.reuse_session,
+        )
         ssh_cmd = (*COLAB_CMD, "ssh", "-s", cfg.session, "--", "bash", "-lc", remote_script)
         active_runner(ssh_cmd, check=True, timeout=_SETUP_TIMEOUT_S)
+        _launch_remote_training(cfg, runner=active_runner)
         discovered_snapshots: set[str] = set()
         try:
             return _watch_remote_training(
@@ -323,7 +389,13 @@ def run_colab_training(
         finally:
             sync_once(cfg, remote_run_dir=run_dir, runner=active_runner, snapshot_names=discovered_snapshots)
     finally:
-        if not cfg.keep_vm:
+        if cfg.keep_vm:
+            _LOGGER.info(
+                "keeping Colab session %r running (--keep-vm); reattach with --reuse-session %s",
+                cfg.session,
+                cfg.session,
+            )
+        else:
             _stop_session(cfg.session, runner=active_runner)
 
 
@@ -334,14 +406,34 @@ def _parse_gpu(raw: str) -> GpuKind:
     return _GPU_MAP[raw]
 
 
+def _resolve_session_args(
+    parser: argparse.ArgumentParser,
+    *,
+    session: str | None,
+    reuse_session: str | None,
+) -> tuple[str, bool]:
+    if reuse_session is not None:
+        if session is not None and session != reuse_session:
+            parser.error(f"--session ({session!r}) and --reuse-session ({reuse_session!r}) must match")
+        return reuse_session, True
+    if session is None:
+        parser.error("either --session or --reuse-session is required")
+    return session, False
+
+
 def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
     parser = argparse.ArgumentParser(
         description="Run jace.train.full_data on a Google Colab GPU with chunked resume, keepalive, and local sync.",
         epilog="Additional arguments (optionally after '--') are forwarded to jace.train.full_data.",
     )
-    parser.add_argument("--session", required=True, help="Colab session name")
+    parser.add_argument("--session", default=None, help="Colab session name for a new VM")
     parser.add_argument("--gpu", choices=GPU_CHOICES, default="L4", help="Colab GPU accelerator")
-    parser.add_argument("--high-mem", action="store_true", default=False, help="request high-RAM machine shape")
+    parser.add_argument(
+        "--high-mem",
+        action="store_true",
+        default=False,
+        help="request high-RAM machine shape (ignored on A100/G4/H100 where Colab rejects shape=hm)",
+    )
     parser.add_argument("--repo-url", default=DEFAULT_REPO_URL, help="Git repository URL cloned on the VM")
     parser.add_argument("--branch", default="main", help="Git branch checked out on the VM")
     parser.add_argument("--decks-path", type=Path, required=True, help="local cached decks.pt to upload")
@@ -383,11 +475,16 @@ def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
     )
     parser.add_argument(
         "--reuse-session",
+        metavar="SESSION",
+        default=None,
+        help="attach to an already-running Colab session name or ID (skips provisioning and unchanged uploads)",
+    )
+    parser.add_argument(
+        "--keep-vm",
         action="store_true",
         default=False,
-        help="attach to an already-provisioned Colab session without re-provisioning or re-uploading",
+        help="skip colab stop on exit so the warm VM can be reused",
     )
-    parser.add_argument("--keep-vm", action="store_true", default=False, help="keep Colab VM running on exit")
     parser.add_argument("--dry-run", action="store_true", default=False, help="print plan without calling colab")
     parser.add_argument(
         "--preflight-first",
@@ -396,9 +493,10 @@ def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
         help="run synchronous --preflight smoke gate over SSH before detaching training",
     )
     ns, extra = parser.parse_known_args(argv)
+    session, reuse_session = _resolve_session_args(parser, session=ns.session, reuse_session=ns.reuse_session)
     forwarded = tuple(extra[1:] if extra and extra[0] == "--" else extra)
     return ColabRunConfig(
-        session=ns.session,
+        session=session,
         decks_path=ns.decks_path,
         backup_dir=ns.backup_dir,
         run_id=ns.run_id,
@@ -413,7 +511,7 @@ def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
         stall_timeout_s=ns.stall_timeout_s,
         eval_stall_timeout_s=ns.eval_stall_timeout_s,
         max_stall_restarts=ns.max_stall_restarts,
-        reuse_session=ns.reuse_session,
+        reuse_session=reuse_session,
         keep_vm=ns.keep_vm,
         dry_run=ns.dry_run,
         preflight_first=ns.preflight_first,

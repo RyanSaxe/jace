@@ -1,28 +1,51 @@
 """Failure-mode invariant tests for the standalone `scripts/colab_run.py` launcher.
 
 Uses an injected `_RecordingRunner` strictly to guard local lifecycle and billing
-invariants: fail-fast input checks before `colab new`, guaranteed VM teardown without
-clobbering local backups when setup fails, chunked SHA-256 uploads for large resume
-states, tunnel-free `colab exec` keepalive polling with timeout recovery and exit-code
-propagation, and side-effect-free `--dry-run` / `--` flag forwarding. Live
-`google-colab-cli` flag compatibility is verified against real Colab runtimes rather
-than mocked subprocesses.
+invariants: fail-fast input checks before `colab new`, GPU `--high-mem` gating,
+guaranteed VM teardown without clobbering local backups when setup fails, gzipped SSH
+stdin and chunked SHA-256 uploads, detached `colab exec` launch/restart, warm VM reuse
+(`--keep-vm` / `--reuse-session`), tunnel-free `colab exec` keepalive polling with
+timeout recovery and exit-code propagation, and side-effect-free `--dry-run` / `--`
+flag forwarding.
 """
 
 from __future__ import annotations
 
+import ast
+import gzip
 import hashlib
+import logging
 import os
 import subprocess
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import pytest
 
-from colab_run import ColabRunConfig, CommandResult, main, run_colab_training
+from colab_run import (
+    ColabRunConfig,
+    CommandResult,
+    GpuKind,
+    build_remote_script,
+    format_dry_run_plan,
+    main,
+    provision_command,
+    remote_launch_code,
+    run_colab_training,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+
+
+@dataclass(frozen=True, slots=True)
+class _Call:
+    cmd: tuple[str, ...]
+    check: bool
+    input_text: str | None
+    input_bytes: bytes | None
+    timeout: float | None
 
 
 class _RecordingRunner:
@@ -30,10 +53,14 @@ class _RecordingRunner:
         self,
         *,
         fail_on_subcommand: str | None = None,
+        fail_gzip_ssh: bool = False,
+        remote_sha_status: str = "SHA_MISSING",
         exec_responses: Sequence[CommandResult | Exception] = (CommandResult(0, "ALIVE=False EXIT=0\n"),),
     ) -> None:
-        self.calls: list[tuple[tuple[str, ...], bool, str | None, float | None]] = []
+        self.calls: list[_Call] = []
         self._fail_on_subcommand = fail_on_subcommand
+        self._fail_gzip_ssh = fail_gzip_ssh
+        self._remote_sha_status = remote_sha_status
         self._exec_responses = list(exec_responses)
 
     def __call__(
@@ -42,29 +69,37 @@ class _RecordingRunner:
         *,
         check: bool = True,
         input_text: str | None = None,
+        input_bytes: bytes | None = None,
         timeout: float | None = None,
     ) -> CommandResult:
         cmd = tuple(args)
-        self.calls.append((cmd, check, input_text, timeout))
+        self.calls.append(_Call(cmd, check, input_text, input_bytes, timeout))
         subcommand = cmd[4] if len(cmd) > 4 else ""
+        if self._fail_gzip_ssh and subcommand == "ssh" and input_bytes is not None:
+            raise subprocess.CalledProcessError(returncode=255, cmd=cmd)
         if self._fail_on_subcommand == subcommand:
             raise subprocess.CalledProcessError(returncode=1, cmd=cmd)
         if subcommand == "exec":
-            next_resp = (
-                self._exec_responses.pop(0) if self._exec_responses else CommandResult(0, "ALIVE=False EXIT=0\n")
-            )
-            if isinstance(next_resp, Exception):
-                raise next_resp
-            return next_resp
+            return self._handle_exec(input_text)
         return CommandResult(returncode=0)
 
+    def _handle_exec(self, input_text: str | None) -> CommandResult:
+        if input_text and "SHA_MATCH" in input_text:
+            return CommandResult(0, f"{self._remote_sha_status}\n")
+        if input_text and "subprocess.Popen" in input_text:
+            return CommandResult(0, "LAUNCHED pid=42\n")
+        next_resp = self._exec_responses.pop(0) if self._exec_responses else CommandResult(0, "ALIVE=False EXIT=0\n")
+        if isinstance(next_resp, Exception):
+            raise next_resp
+        return next_resp
+
     def subcommands(self) -> list[str]:
-        return [cmd[4] for cmd, _, _, _ in self.calls]
+        return [call.cmd[4] for call in self.calls]
 
 
-def _make_decks(tmp_path: Path) -> Path:
+def _make_decks(tmp_path: Path, content: bytes = b"decks") -> Path:
     decks = tmp_path / "decks.pt"
-    decks.write_bytes(b"decks")
+    decks.write_bytes(content)
     return decks
 
 
@@ -139,6 +174,7 @@ def test_setup_failure_stops_vm_without_syncing_and_download_errors_still_stop(t
         "upload",
         "ssh",
         "exec",
+        "exec",
         "download",
         "download",
         "download",
@@ -174,14 +210,21 @@ def test_resume_from_prepares_dirs_chunks_large_state_and_verifies_sha256(tmp_pa
 
     expected_sha = hashlib.sha256(large_state).hexdigest()
     part_uploads = [
-        cmd for cmd, _, _, _ in runner.calls if cmd[4] == "upload" and "resume-state.pt.parts/part-" in cmd[8]
+        call.cmd for call in runner.calls if call.cmd[4] == "upload" and "resume-state.pt.parts/part-" in call.cmd[8]
     ]
     assert len(part_uploads) == 3
 
-    ssh_cmds = [cmd for cmd, _, _, _ in runner.calls if cmd[4] == "ssh"]
+    ssh_cmds = [call.cmd for call in runner.calls if call.cmd[4] == "ssh"]
     assert any("forensics" in " ".join(cmd) and "games" in " ".join(cmd) for cmd in ssh_cmds)
     assert any(expected_sha in cmd[-1] and "sha256sum" in cmd[-1] for cmd in ssh_cmds)
-    assert any("--decks-path /content/decks.pt --resume" in cmd[-1] for cmd in ssh_cmds)
+
+    launch_calls = [
+        call
+        for call in runner.calls
+        if call.cmd[4] == "exec" and call.input_text and "subprocess.Popen" in call.input_text
+    ]
+    assert len(launch_calls) == 1
+    assert "--decks-path /content/decks.pt --resume" in (launch_calls[0].input_text or "")
 
 
 def test_poll_loop_recovers_timeout_syncs_periodically_and_returns_remote_exit(tmp_path: Path) -> None:
@@ -202,10 +245,10 @@ def test_poll_loop_recovers_timeout_syncs_periodically_and_returns_remote_exit(t
         sync_interval_s=1,
     )
     assert run_colab_training(cfg, runner=runner) == 7
-    exec_calls = [call for call in runner.calls if call[0][4] == "exec"]
-    assert len(exec_calls) == 3
-    assert all(timeout == 90.0 for _, _, _, timeout in exec_calls)
-    download_calls = [call for call in runner.calls if call[0][4] == "download"]
+    exec_calls = [call for call in runner.calls if call.cmd[4] == "exec"]
+    assert len(exec_calls) == 4  # 1 detached launch + 3 poll ticks
+    assert all(call.timeout == 90.0 for call in exec_calls)
+    download_calls = [call for call in runner.calls if call.cmd[4] == "download"]
     assert len(download_calls) == 12  # 3 periodic ticks * 3 files + final sync * 3 files
     assert runner.subcommands()[-2:] == ["stop", "usage"]
 
@@ -251,7 +294,9 @@ def test_cli_dry_run_forwards_after_double_dash_and_executes_zero_commands(
     assert not backup_dir.exists()
     output = capsys.readouterr().out
     assert 'export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"' in output
-    assert "nohup bash -lc" in output
+    assert "nohup" not in output
+    assert "subprocess.Popen" in output
+    assert "start_new_session=True" in output
     assert "uv run python -m jace.train.full_data" in output
     assert "--updates 25 --eval-every 5" in output
     assert " -- --updates" not in output
@@ -286,11 +331,17 @@ def test_stall_watchdog_restarts_with_shifted_seed_and_stops_on_exhaustion(tmp_p
         extra_args=("--seed", "5"),
     )
     assert run_colab_training(recover_cfg, runner=recover_runner, clock=fake_clock) == 0
-    ssh_cmds = [cmd[-1] for cmd, _, _, _ in recover_runner.calls if cmd[4] == "ssh"]
-    assert len(ssh_cmds) == 2
-    assert "/content/jace/.venv/bin/python" in ssh_cmds[1]
-    assert "--resume" in ssh_cmds[1]
-    assert "--seed 1005" in ssh_cmds[1]
+    ssh_cmds = [call.cmd[-1] for call in recover_runner.calls if call.cmd[4] == "ssh"]
+    assert len(ssh_cmds) == 1  # bootstrap only; restart uses detached colab exec
+    launch_codes = [
+        call.input_text
+        for call in recover_runner.calls
+        if call.cmd[4] == "exec" and call.input_text and "subprocess.Popen" in call.input_text
+    ]
+    assert len(launch_codes) == 2
+    assert "/content/jace/.venv/bin/python" in launch_codes[1]
+    assert "--resume" in launch_codes[1]
+    assert "--seed 1005" in launch_codes[1]
 
     # Exhausting max_stall_restarts=0 stops the VM and returns exit code 124
     exhaust_runner = _RecordingRunner(
@@ -348,10 +399,240 @@ def test_chunked_upload_sends_keepalive_and_prefers_newer_backup_resume(tmp_path
     assert run_colab_training(cfg, runner=runner) == 0
 
     keepalive_calls = [
-        call for call in runner.calls if call[0][4] == "exec" and call[2] == "print('upload-keepalive')\n"
+        call for call in runner.calls if call.cmd[4] == "exec" and call.input_text == "print('upload-keepalive')\n"
     ]
     assert len(keepalive_calls) == 1
 
     expected_sha = hashlib.sha256(newer_bytes).hexdigest()
-    ssh_cmds = [cmd[-1] for cmd, _, _, _ in runner.calls if cmd[4] == "ssh"]
+    ssh_cmds = [call.cmd[-1] for call in runner.calls if call.cmd[4] == "ssh"]
     assert any(expected_sha in script for script in ssh_cmds)
+
+
+def test_detached_launch_uses_colab_exec_with_valid_python_and_no_ssh_nohup(tmp_path: Path) -> None:
+    decks = _make_decks(tmp_path)
+    cfg = ColabRunConfig(
+        session="exec-launch",
+        decks_path=decks,
+        backup_dir=tmp_path / "backup",
+        run_id="r-launch",
+        poll_interval_s=0,
+        sync_interval_s=0,
+        extra_args=("--updates", "50"),
+    )
+    bootstrap = build_remote_script(cfg)
+    assert "nohup" not in bootstrap
+    assert "train.pid" not in bootstrap
+
+    launch_code = remote_launch_code(cfg)
+    ast.parse(launch_code)
+    assert "subprocess.Popen" in launch_code
+    assert "start_new_session=True" in launch_code
+    assert "stdin=subprocess.DEVNULL" in launch_code
+    assert "close_fds=True" in launch_code
+    assert "--updates 50" in launch_code
+
+    restart_code = remote_launch_code(cfg, force_resume=True, seed_offset=1000, append_log=True, kill_existing=True)
+    ast.parse(restart_code)
+    assert "RESTARTED pid=" in restart_code
+    assert "--resume" in restart_code
+    assert "--seed 1001" in restart_code
+
+    fail_runner = _RecordingRunner(fail_on_subcommand="exec")
+    with pytest.raises(subprocess.CalledProcessError):
+        run_colab_training(cfg, runner=fail_runner)
+    assert fail_runner.subcommands() == ["new", "upload", "ssh", "exec", "stop", "usage"]
+
+
+def test_high_mem_guarded_by_gpu_shape(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    decks = _make_decks(tmp_path)
+    cases: tuple[tuple[GpuKind, bool, bool], ...] = (
+        ("T4", True, False),
+        ("L4", True, False),
+        ("A100", False, True),
+        ("G4", False, True),
+        ("H100", False, True),
+    )
+    for gpu, expect_flag, expect_warning in cases:
+        caplog.clear()
+        cfg = ColabRunConfig(
+            session="hm-test",
+            decks_path=decks,
+            backup_dir=tmp_path / "backup",
+            run_id="r-hm",
+            gpu=gpu,
+            high_mem=True,
+        )
+        with caplog.at_level(logging.WARNING):
+            cmd = provision_command(cfg)
+        assert ("--high-mem" in cmd) is expect_flag
+        assert bool(caplog.records) is expect_warning
+        if expect_warning:
+            assert gpu in caplog.text
+            assert "shape=hm" in caplog.text
+
+        caplog.clear()
+        no_hm_cfg = ColabRunConfig(
+            session="hm-off",
+            decks_path=decks,
+            backup_dir=tmp_path / "backup",
+            run_id="r-no-hm",
+            gpu=gpu,
+            high_mem=False,
+        )
+        with caplog.at_level(logging.WARNING):
+            assert "--high-mem" not in provision_command(no_hm_cfg)
+        assert caplog.records == []
+
+
+def test_large_upload_streams_gzip_over_ssh_stdin_and_falls_back_on_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    payload = b"mtg-deck-record-0123456789\n" * 2000  # ~54 KiB, compresses tightly
+    decks = _make_decks(tmp_path, content=payload)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    runner = _RecordingRunner()
+    cfg = ColabRunConfig(
+        session="gzip-ok",
+        decks_path=decks,
+        backup_dir=tmp_path / "backup-ok",
+        run_id="r-gz",
+        poll_interval_s=0,
+        sync_interval_s=0,
+        gzip_upload_threshold_bytes=1024,
+    )
+    assert run_colab_training(cfg, runner=runner) == 0
+
+    gzip_calls = [call for call in runner.calls if call.cmd[4] == "ssh" and call.input_bytes is not None]
+    assert len(gzip_calls) == 1
+    assert gzip_calls[0].input_bytes is not None
+    assert len(gzip_calls[0].input_bytes) < len(payload)
+    assert gzip.decompress(gzip_calls[0].input_bytes) == payload
+    assert "gunzip -c" in gzip_calls[0].cmd[-1]
+    assert expected_sha in gzip_calls[0].cmd[-1]
+    assert "mv -f" in gzip_calls[0].cmd[-1]
+    assert [call for call in runner.calls if call.cmd[4] == "upload"] == []
+
+    # Transient gzip SSH error logs a warning and falls back to `colab upload`.
+    fallback_runner = _RecordingRunner(fail_gzip_ssh=True)
+    with caplog.at_level(logging.WARNING):
+        assert run_colab_training(cfg, runner=fallback_runner) == 0
+    assert "falling back to colab upload" in caplog.text
+    upload_calls = [call for call in fallback_runner.calls if call.cmd[4] == "upload"]
+    assert len(upload_calls) == 1
+
+
+def test_keep_vm_and_reuse_session_lifecycle_and_cli_parsing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payload = b"warm-decks-payload" * 200
+    decks = _make_decks(tmp_path, content=payload)
+
+    # 1. --keep-vm skips `colab stop` and `colab usage` on clean exit.
+    keep_runner = _RecordingRunner()
+    keep_cfg = ColabRunConfig(
+        session="warm-a100",
+        decks_path=decks,
+        backup_dir=tmp_path / "backup-run1",
+        run_id="run-1",
+        gpu="A100",
+        poll_interval_s=0,
+        sync_interval_s=0,
+        keep_vm=True,
+    )
+    assert run_colab_training(keep_cfg, runner=keep_runner) == 0
+    assert "stop" not in keep_runner.subcommands()
+    assert "usage" not in keep_runner.subcommands()
+
+    # 2. --reuse-session with matching remote decks.pt skips `colab new` and deck upload,
+    #    updates repo via SSH, and does NOT force --resume for a fresh chained run.
+    reuse_match_runner = _RecordingRunner(remote_sha_status="SHA_MATCH")
+    reuse_cfg = ColabRunConfig(
+        session="warm-a100",
+        decks_path=decks,
+        backup_dir=tmp_path / "backup-run2",
+        run_id="run-2",
+        branch="fix/colab-plumbing",
+        poll_interval_s=0,
+        sync_interval_s=0,
+        reuse_session=True,
+        keep_vm=True,
+        gzip_upload_threshold_bytes=1024,
+    )
+    assert run_colab_training(reuse_cfg, runner=reuse_match_runner) == 0
+    assert "new" not in reuse_match_runner.subcommands()
+    assert "upload" not in reuse_match_runner.subcommands()
+    assert [c for c in reuse_match_runner.calls if c.cmd[4] == "ssh" and c.input_bytes is not None] == []
+    ssh_bootstrap = [c.cmd[-1] for c in reuse_match_runner.calls if c.cmd[4] == "ssh"]
+    assert len(ssh_bootstrap) == 1
+    assert "fetch origin fix/colab-plumbing" in ssh_bootstrap[0]
+    launch_calls = [
+        c
+        for c in reuse_match_runner.calls
+        if c.cmd[4] == "exec" and c.input_text and "subprocess.Popen" in c.input_text
+    ]
+    assert len(launch_calls) == 1
+    assert "--resume" not in (launch_calls[0].input_text or "")
+
+    # 3. --reuse-session uploads decks.pt when remote copy is missing or stale.
+    reuse_miss_runner = _RecordingRunner(remote_sha_status="SHA_MISSING")
+    assert run_colab_training(reuse_cfg, runner=reuse_miss_runner) == 0
+    assert "new" not in reuse_miss_runner.subcommands()
+    gzip_uploads = [c for c in reuse_miss_runner.calls if c.cmd[4] == "ssh" and c.input_bytes is not None]
+    assert len(gzip_uploads) == 1
+
+    # 4. Dry-run plan for --reuse-session omits `colab new`.
+    dry_plan = format_dry_run_plan(reuse_cfg)
+    assert "colab new" not in dry_plan
+
+    # 5. CLI accepts `--reuse-session <name>` without `--session`, and rejects missing/mismatched sessions.
+    capsys.readouterr()
+    code = main(
+        [
+            "--reuse-session",
+            "warm-a100",
+            "--keep-vm",
+            "--decks-path",
+            str(decks),
+            "--backup-dir",
+            str(tmp_path / "backup-cli-reuse"),
+            "--run-id",
+            "run-3",
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    cli_out = capsys.readouterr().out
+    assert "colab new" not in cli_out
+    assert "colab stop" not in cli_out
+    assert "-s warm-a100" in cli_out
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--decks-path",
+                str(decks),
+                "--backup-dir",
+                str(tmp_path / "backup-no-sess"),
+                "--run-id",
+                "r",
+                "--dry-run",
+            ]
+        )
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--session",
+                "sess-a",
+                "--reuse-session",
+                "sess-b",
+                "--decks-path",
+                str(decks),
+                "--backup-dir",
+                str(tmp_path / "backup-mismatch"),
+                "--run-id",
+                "r",
+                "--dry-run",
+            ]
+        )

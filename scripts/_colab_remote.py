@@ -1,20 +1,21 @@
-"""Remote bash script builders and chunked transfer helpers for `scripts/colab_run.py`.
+"""Remote bootstrap, detached launch, and transfer helpers for `scripts/colab_run.py`.
 
 Defines the Colab launcher configuration and command protocols (`ColabRunConfig`,
-`CommandResult`, `CommandRunner`), remote bootstrap/restart/poll script generation,
-SHA-256-verified chunked uploads, incremental snapshot downloads, and dry-run plan
-formatting.
+`CommandResult`, `CommandRunner`), remote bootstrap/launch/poll code generation,
+gzipped SSH stdin and chunked SHA-256 uploads, incremental snapshot downloads, and
+dry-run plan formatting.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import logging
 import shlex
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ __all__ = (
     "COLAB_CMD",
     "DEFAULT_EVAL_STALL_TIMEOUT_S",
     "DEFAULT_EXPERIMENT",
+    "DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES",
     "DEFAULT_MAX_STALL_RESTARTS",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_REPO_URL",
@@ -32,6 +34,7 @@ __all__ = (
     "DEFAULT_SYNC_INTERVAL_S",
     "DEFAULT_UPLOAD_CHUNK_BYTES",
     "GPU_CHOICES",
+    "HIGH_MEM_SUPPORTED_GPUS",
     "REMOTE_DECKS_PATH",
     "REMOTE_EXEC_TIMEOUT_S",
     "REMOTE_EXIT_FILE",
@@ -47,7 +50,6 @@ __all__ = (
     "GpuKind",
     "build_preflight_args",
     "build_remote_script",
-    "build_restart_script",
     "build_train_args",
     "extract_int_flag",
     "format_dry_run_plan",
@@ -57,6 +59,7 @@ __all__ = (
     "planned_commands",
     "prepare_resume_dirs_command",
     "provision_command",
+    "remote_launch_code",
     "remote_poll_code",
     "remote_run_dir",
     "resume_uploads",
@@ -71,6 +74,8 @@ __all__ = (
 GpuKind = Literal["T4", "L4", "G4", "A100", "H100"]
 
 GPU_CHOICES: tuple[GpuKind, ...] = ("T4", "L4", "G4", "A100", "H100")
+# Colab's /tun/m/assign rejects shape=hm with HTTP 400 on A100, G4, and H100.
+HIGH_MEM_SUPPORTED_GPUS: frozenset[GpuKind] = frozenset({"T4", "L4"})
 DEFAULT_REPO_URL = "https://github.com/RyanSaxe/jace.git"
 DEFAULT_EXPERIMENT = "colab"
 DEFAULT_POLL_INTERVAL_S = 300
@@ -79,6 +84,7 @@ DEFAULT_STALL_TIMEOUT_S = 180
 DEFAULT_EVAL_STALL_TIMEOUT_S = 1800
 DEFAULT_MAX_STALL_RESTARTS = 20
 DEFAULT_UPLOAD_CHUNK_BYTES = 48 * 1024 * 1024
+DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
 
 COLAB_CMD: tuple[str, ...] = ("uvx", "--from", "google-colab-cli", "colab")
 REMOTE_DECKS_PATH = "/content/decks.pt"
@@ -113,6 +119,7 @@ class CommandRunner(Protocol):
         *,
         check: bool = True,
         input_text: str | None = None,
+        input_bytes: bytes | None = None,
         timeout: float | None = None,
     ) -> CommandResult: ...
 
@@ -135,6 +142,7 @@ class ColabRunConfig:
     eval_stall_timeout_s: int = DEFAULT_EVAL_STALL_TIMEOUT_S
     max_stall_restarts: int = DEFAULT_MAX_STALL_RESTARTS
     upload_chunk_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES
+    gzip_upload_threshold_bytes: int = DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES
     reuse_session: bool = False
     keep_vm: bool = False
     dry_run: bool = False
@@ -147,6 +155,12 @@ def remote_run_dir(cfg: ColabRunConfig) -> str:
 
 
 def provision_command(cfg: ColabRunConfig) -> tuple[str, ...]:
+    if cfg.high_mem and cfg.gpu not in HIGH_MEM_SUPPORTED_GPUS:
+        _LOGGER.warning(
+            "omitting --high-mem for GPU %s (Colab rejects shape=hm with HTTP 400 on A100/G4/H100)",
+            cfg.gpu,
+        )
+        return (*COLAB_CMD, "new", "-s", cfg.session, "--gpu", cfg.gpu)
     extra = ("--high-mem",) if cfg.high_mem else ()
     return (*COLAB_CMD, "new", "-s", cfg.session, "--gpu", cfg.gpu, *extra)
 
@@ -245,16 +259,12 @@ def build_preflight_args(cfg: ColabRunConfig) -> list[str]:
 
 
 def build_remote_script(cfg: ColabRunConfig) -> str:
-    train_args = build_train_args(cfg, force_resume=cfg.reuse_session)
     branch_q = shlex.quote(cfg.branch)
-    clone_cmd = (
-        f"  git clone --branch {branch_q} --single-branch {shlex.quote(cfg.repo_url)} {shlex.quote(REMOTE_REPO_DIR)}"
-    )
-    inner_cmd = f"{shlex.join(train_args)}; rc=$?; echo $rc > {REMOTE_EXIT_FILE}; exit $rc"
+    repo_q = shlex.quote(REMOTE_REPO_DIR)
+    clone_cmd = f"  git clone --branch {branch_q} --single-branch {shlex.quote(cfg.repo_url)} {repo_q}"
     repo_sync_cmd = (
-        f"if [ ! -d {shlex.quote(REMOTE_REPO_DIR)}/.git ]; then\n{clone_cmd}\nelse\n"
-        f"  git -C {shlex.quote(REMOTE_REPO_DIR)} fetch origin {branch_q} && "
-        f"git -C {shlex.quote(REMOTE_REPO_DIR)} checkout -B {branch_q} FETCH_HEAD\nfi"
+        f"if [ ! -d {repo_q}/.git ]; then\n{clone_cmd}\nelse\n"
+        f"  git -C {repo_q} fetch origin {branch_q} && git -C {repo_q} checkout -B {branch_q} FETCH_HEAD\nfi"
     )
     preflight_lines = [shlex.join(build_preflight_args(cfg))] if cfg.preflight_first else []
     lines = [
@@ -264,31 +274,54 @@ def build_remote_script(cfg: ColabRunConfig) -> str:
         "if ! command -v uv >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; fi",
         repo_sync_cmd,
         *([_KILL_REMOTE_TRAIN, "sleep 2"] if cfg.reuse_session else []),
-        f"cd {shlex.quote(REMOTE_REPO_DIR)}",
+        f"cd {repo_q}",
         "uv sync --frozen",
         *preflight_lines,
-        f"rm -f {REMOTE_EXIT_FILE}",
-        f"nohup bash -lc {shlex.quote(inner_cmd)} >{REMOTE_LOG_FILE} 2>&1 </dev/null &",
-        f"PID=$!; echo $PID > {REMOTE_PID_FILE}; sleep 2; kill -0 $PID; echo LAUNCHED pid=$PID",
     ]
     return "\n".join(lines) + "\n"
 
 
-def build_restart_script(cfg: ColabRunConfig, *, seed_offset: int) -> str:
-    train_args = build_train_args(cfg, force_resume=True, seed_offset=seed_offset)
+def remote_launch_code(
+    cfg: ColabRunConfig,
+    *,
+    force_resume: bool = False,
+    seed_offset: int = 0,
+    append_log: bool = False,
+    kill_existing: bool = False,
+) -> str:
+    train_args = build_train_args(cfg, force_resume=force_resume, seed_offset=seed_offset)
     inner_cmd = f"{shlex.join(train_args)}; rc=$?; echo $rc > {REMOTE_EXIT_FILE}; exit $rc"
-    lines = [
-        "set -euo pipefail",
-        'export PATH="$HOME/.local/bin:$PATH"',
-        'export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"',
-        _KILL_REMOTE_TRAIN,
-        "sleep 2",
-        f"cd {shlex.quote(REMOTE_REPO_DIR)}",
-        f"rm -f {REMOTE_EXIT_FILE}",
-        f"nohup bash -lc {shlex.quote(inner_cmd)} >>{REMOTE_LOG_FILE} 2>&1 </dev/null &",
-        f"PID=$!; echo $PID > {REMOTE_PID_FILE}; sleep 2; kill -0 $PID; echo RESTARTED pid=$PID",
-    ]
-    return "\n".join(lines) + "\n"
+    log_mode = "ab" if append_log else "wb"
+    tag = "RESTARTED" if kill_existing else "LAUNCHED"
+    kill_block = (
+        f"subprocess.run(['bash', '-c', {_KILL_REMOTE_TRAIN!r}], check=False)\ntime.sleep(2)\n" if kill_existing else ""
+    )
+    return (
+        "import os, pathlib, subprocess, time\n"
+        f"{kill_block}"
+        f"pathlib.Path({REMOTE_EXIT_FILE!r}).unlink(missing_ok=True)\n"
+        "env = os.environ.copy()\n"
+        'env["PATH"] = f"{os.path.expanduser(\'~\')}/.local/bin:" + env.get("PATH", "")\n'
+        'env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"\n'
+        f"with pathlib.Path({REMOTE_LOG_FILE!r}).open({log_mode!r}) as log_fh:\n"
+        "    proc = subprocess.Popen(\n"
+        f"        ['bash', '-c', {inner_cmd!r}],\n"
+        f"        cwd={REMOTE_REPO_DIR!r},\n"
+        "        env=env,\n"
+        "        stdin=subprocess.DEVNULL,\n"
+        "        stdout=log_fh,\n"
+        "        stderr=subprocess.STDOUT,\n"
+        "        start_new_session=True,\n"
+        "        close_fds=True,\n"
+        "    )\n"
+        f"pathlib.Path({REMOTE_PID_FILE!r}).write_text(f'{{proc.pid}}\\n')\n"
+        "time.sleep(2)\n"
+        "rc = proc.poll()\n"
+        "if rc is not None:\n"
+        f"    tail = pathlib.Path({REMOTE_LOG_FILE!r}).read_text(errors='ignore')[-1500:]\n"
+        "    raise RuntimeError(f'remote training exited immediately (rc={rc}):\\n{tail}')\n"
+        f"print(f'{tag} pid={{proc.pid}}')\n"
+    )
 
 
 def remote_poll_code(remote_run_dir_path: str) -> str:
@@ -331,22 +364,82 @@ def remote_poll_code(remote_run_dir_path: str) -> str:
 _UPLOAD_KEEPALIVE_EVERY = 5
 
 
-def upload_file(
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _remote_file_matches_sha(
+    cfg: ColabRunConfig,
+    *,
+    remote_path: str,
+    expected_sha: str,
+    runner: CommandRunner,
+) -> bool:
+    check_code = (
+        "import hashlib, pathlib\n"
+        f"p = pathlib.Path({remote_path!r})\n"
+        "if p.is_file():\n"
+        "    h = hashlib.sha256()\n"
+        "    with p.open('rb') as fh:\n"
+        "        for chunk in iter(lambda: fh.read(1048576), b''):\n"
+        "            h.update(chunk)\n"
+        f"    print('SHA_MATCH' if h.hexdigest() == {expected_sha!r} else 'SHA_MISMATCH')\n"
+        "else:\n"
+        "    print('SHA_MISSING')\n"
+    )
+    try:
+        result = runner(
+            (*COLAB_CMD, "exec", "-s", cfg.session, "--timeout", str(REMOTE_EXEC_TIMEOUT_S)),
+            check=False,
+            input_text=check_code,
+            timeout=90.0,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0 and "SHA_MATCH" in result.stdout.split()
+
+
+def _gzip_ssh_command(session: str, *, remote_path: str, expected_sha: str) -> tuple[str, ...]:
+    remote_q = shlex.quote(remote_path)
+    parent_q = shlex.quote(str(PurePosixPath(remote_path).parent))
+    tmp_q = shlex.quote(f"{remote_path}.tmp")
+    remote_cmd = (
+        f"set -euo pipefail; mkdir -p {parent_q}; trap 'rm -f {tmp_q}' EXIT; "
+        f"gunzip -c > {tmp_q}; actual=$(sha256sum {tmp_q} | awk '{{print $1}}'); "
+        f'test "$actual" = {shlex.quote(expected_sha)}; mv -f {tmp_q} {remote_q}'
+    )
+    return (*COLAB_CMD, "ssh", "-s", session, "--", "bash", "-c", remote_cmd)
+
+
+def _upload_gzip_ssh(
     cfg: ColabRunConfig,
     *,
     local_path: Path,
     remote_path: str,
+    payload: bytes,
+    expected_sha: str,
     runner: CommandRunner,
 ) -> None:
-    if local_path.stat().st_size <= cfg.upload_chunk_bytes:
-        runner(
-            (*COLAB_CMD, "upload", "-s", cfg.session, str(local_path), remote_path),
-            check=True,
-            timeout=TRANSFER_TIMEOUT_S,
-        )
-        return
+    compressed = gzip.compress(payload, compresslevel=6)
+    _LOGGER.info(
+        "streaming %s over gzip SSH (%d -> %d bytes) to %s",
+        local_path.name,
+        len(payload),
+        len(compressed),
+        remote_path,
+    )
+    cmd = _gzip_ssh_command(cfg.session, remote_path=remote_path, expected_sha=expected_sha)
+    runner(cmd, check=True, input_bytes=compressed, timeout=TRANSFER_TIMEOUT_S)
 
-    payload = local_path.read_bytes()
+
+def _upload_chunked(
+    cfg: ColabRunConfig,
+    *,
+    payload: bytes,
+    remote_path: str,
+    runner: CommandRunner,
+) -> None:
     expected_sha = hashlib.sha256(payload).hexdigest()
     remote_parts_dir = f"{remote_path}.parts"
     runner((*COLAB_CMD, "ssh", "-s", cfg.session, "--", "mkdir", "-p", remote_parts_dir), check=True, timeout=60.0)
@@ -381,6 +474,58 @@ def upload_file(
         check=True,
         timeout=TRANSFER_TIMEOUT_S,
     )
+
+
+def _upload_via_colab_api(
+    cfg: ColabRunConfig,
+    *,
+    local_path: Path,
+    remote_path: str,
+    runner: CommandRunner,
+) -> None:
+    if local_path.stat().st_size <= cfg.upload_chunk_bytes:
+        runner(
+            (*COLAB_CMD, "upload", "-s", cfg.session, str(local_path), remote_path),
+            check=True,
+            timeout=TRANSFER_TIMEOUT_S,
+        )
+        return
+    _upload_chunked(cfg, payload=local_path.read_bytes(), remote_path=remote_path, runner=runner)
+
+
+def upload_file(
+    cfg: ColabRunConfig,
+    *,
+    local_path: Path,
+    remote_path: str,
+    runner: CommandRunner,
+    skip_if_unchanged: bool = False,
+) -> bool:
+    if skip_if_unchanged:
+        expected_sha = _sha256_file(local_path)
+        if _remote_file_matches_sha(cfg, remote_path=remote_path, expected_sha=expected_sha, runner=runner):
+            _LOGGER.info("remote %s already matches local sha256; skipping upload", remote_path)
+            return False
+
+    if local_path.stat().st_size > cfg.gzip_upload_threshold_bytes:
+        payload = local_path.read_bytes()
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        try:
+            _upload_gzip_ssh(
+                cfg,
+                local_path=local_path,
+                remote_path=remote_path,
+                payload=payload,
+                expected_sha=expected_sha,
+                runner=runner,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            _LOGGER.warning("gzip SSH upload failed for %s (%s); falling back to colab upload", remote_path, exc)
+        else:
+            return True
+
+    _upload_via_colab_api(cfg, local_path=local_path, remote_path=remote_path, runner=runner)
+    return True
 
 
 def incremental_snapshot_targets(
@@ -443,14 +588,26 @@ def _resolve_resume_dir(cfg: ColabRunConfig) -> Path | None:
     return cfg.resume_from
 
 
-def upload_resume_files(cfg: ColabRunConfig, *, remote_run_dir_path: str, runner: CommandRunner) -> None:
+def upload_resume_files(
+    cfg: ColabRunConfig,
+    *,
+    remote_run_dir_path: str,
+    runner: CommandRunner,
+    skip_if_unchanged: bool = False,
+) -> None:
     resume_dir = _resolve_resume_dir(cfg)
     if resume_dir is None:
         return
     # Jupyter's Contents API requires parent folders to exist before PUT uploads.
     runner(prepare_resume_dirs_command(cfg.session, remote_run_dir_path=remote_run_dir_path), check=True, timeout=60.0)
     for local_path, remote_path in resume_uploads(resume_dir, remote_run_dir_path=remote_run_dir_path):
-        upload_file(cfg, local_path=local_path, remote_path=remote_path, runner=runner)
+        upload_file(
+            cfg,
+            local_path=local_path,
+            remote_path=remote_path,
+            runner=runner,
+            skip_if_unchanged=skip_if_unchanged,
+        )
 
 
 def sync_metrics_only(cfg: ColabRunConfig, *, remote_run_dir_path: str, runner: CommandRunner) -> None:
@@ -469,18 +626,25 @@ def sync_metrics_only(cfg: ColabRunConfig, *, remote_run_dir_path: str, runner: 
         _LOGGER.warning("metrics sync before restart failed: %s", exc)
 
 
+def _planned_upload_command(cfg: ColabRunConfig, *, local_path: Path, remote_path: str) -> tuple[str, ...]:
+    if local_path.is_file() and local_path.stat().st_size > cfg.gzip_upload_threshold_bytes:
+        return (*COLAB_CMD, "ssh", "-s", cfg.session, "--", "bash", "-c", f"gunzip -c > {shlex.quote(remote_path)}")
+    return (*COLAB_CMD, "upload", "-s", cfg.session, str(local_path), remote_path)
+
+
 def planned_commands(cfg: ColabRunConfig, *, remote_run_dir_path: str, remote_script: str) -> list[tuple[str, ...]]:
-    commands: list[tuple[str, ...]] = [
-        provision_command(cfg),
-        (*COLAB_CMD, "upload", "-s", cfg.session, str(cfg.decks_path), REMOTE_DECKS_PATH),
-    ]
+    commands: list[tuple[str, ...]] = []
+    if not cfg.reuse_session:
+        commands.append(provision_command(cfg))
+    commands.append(_planned_upload_command(cfg, local_path=cfg.decks_path, remote_path=REMOTE_DECKS_PATH))
     if cfg.resume_from is not None:
         commands.append(prepare_resume_dirs_command(cfg.session, remote_run_dir_path=remote_run_dir_path))
         commands.extend(
-            (*COLAB_CMD, "upload", "-s", cfg.session, str(local_path), remote_path)
+            _planned_upload_command(cfg, local_path=local_path, remote_path=remote_path)
             for local_path, remote_path in resume_uploads(cfg.resume_from, remote_run_dir_path=remote_run_dir_path)
         )
     commands.append((*COLAB_CMD, "ssh", "-s", cfg.session, "--", "bash", "-lc", remote_script))
+    commands.append((*COLAB_CMD, "exec", "-s", cfg.session, "--timeout", str(REMOTE_EXEC_TIMEOUT_S)))
     commands.append((*COLAB_CMD, "exec", "-s", cfg.session, "--timeout", str(REMOTE_EXEC_TIMEOUT_S)))
     commands.extend(
         (*COLAB_CMD, "download", "-s", cfg.session, remote_path, str(local_path))
@@ -495,6 +659,7 @@ def planned_commands(cfg: ColabRunConfig, *, remote_run_dir_path: str, remote_sc
 def format_dry_run_plan(cfg: ColabRunConfig) -> str:
     run_dir = remote_run_dir(cfg)
     remote_script = build_remote_script(cfg)
+    launch_code = remote_launch_code(cfg)
     commands = planned_commands(cfg, remote_run_dir_path=run_dir, remote_script=remote_script)
     sections = [
         "Local commands:",
@@ -502,5 +667,8 @@ def format_dry_run_plan(cfg: ColabRunConfig) -> str:
         "",
         "Remote script:",
         remote_script.rstrip("\n"),
+        "",
+        "Remote launch code:",
+        launch_code.rstrip("\n"),
     ]
     return "\n".join(sections) + "\n"
