@@ -246,6 +246,7 @@ def _evaluate_instant_cast(
     cards: dict[int, managym.Card],
     knowledge: dict[str, CardProfile],
     obs: managym.Observation,
+    in_attackers_window: bool,
     in_blockers_window: bool,
     in_opp_end: bool,
 ) -> float | None:
@@ -259,6 +260,8 @@ def _evaluate_instant_cast(
         return estimate_card_play_value(card, prof, obs=obs)
     if in_blockers_window and prof is not None and (prof.is_combat_trick or prof.polarity in {"harmful", "ambiguous"}):
         return estimate_card_play_value(card, prof, obs=obs)
+    if in_attackers_window and (prof is None or not prof.is_combat_trick):
+        return estimate_card_play_value(card, prof, obs=obs)
     return None
 
 
@@ -270,6 +273,7 @@ def _evaluate_instant_action(
     my_perms: dict[int, managym.Permanent],
     knowledge: dict[str, CardProfile],
     obs: managym.Observation,
+    in_attackers_window: bool,
     in_blockers_window: bool,
     in_opp_end: bool,
 ) -> float | None:
@@ -279,6 +283,7 @@ def _evaluate_instant_action(
             cards=cards,
             knowledge=knowledge,
             obs=obs,
+            in_attackers_window=in_attackers_window,
             in_blockers_window=in_blockers_window,
             in_opp_end=in_opp_end,
         )
@@ -305,6 +310,7 @@ def _collect_instant_options(
     obs: managym.Observation,
     *,
     knowledge: dict[str, CardProfile],
+    in_attackers_window: bool,
     in_blockers_window: bool,
     in_opp_end: bool,
 ) -> list[int]:
@@ -319,6 +325,7 @@ def _collect_instant_options(
             my_perms=my_perms,
             knowledge=knowledge,
             obs=obs,
+            in_attackers_window=in_attackers_window,
             in_blockers_window=in_blockers_window,
             in_opp_end=in_opp_end,
         )
@@ -375,7 +382,8 @@ def _active_stack_polarity(
         for ab in prof.activated_abilities:
             if ab.index == ab_idx:
                 return ab.polarity, False
-    return prof.polarity, prof.targets_own_land
+    use_trig = prof.polarity == "neutral" and prof.trigger_polarity != "neutral"
+    return (prof.trigger_polarity if use_trig else prof.polarity), prof.targets_own_land
 
 
 def _score_permanent_target(
@@ -450,10 +458,9 @@ class JaceHeuristic:
             and self._needs_main_lookahead(obs, options=options, needs_eval=needs_eval)
         ):
             top = sorted(options, key=lambda o: (o.value, o.cost.mana_value), reverse=True)[:_MAX_MAIN_LOOKAHEAD]
-            cands = [opt.action_index for opt in top]
-            if pass_idx not in cands:
-                cands.append(pass_idx)
-            return choose_via_1ply(env, obs, candidates=cands, fast_choose=self.select_action)
+            # Put pass_idx first so zero-EV ties prefer passing and cannot loop on 0-mana abilities.
+            cands = [pass_idx, *(opt.action_index for opt in top if opt.action_index != pass_idx)]
+            return choose_via_1ply(env, obs, candidates=cands, fast_choose=self.select_action, followup_main_casts=1)
         packed = pick_mana_packed_play(obs, options=options, knowledge=self._knowledge)
         return pass_idx if packed is None else packed
 
@@ -469,14 +476,18 @@ class JaceHeuristic:
             return self._choose_main_priority(obs, env=env, pass_idx=pass_idx)
 
         step = obs.turn.step
-        in_blockers = step == managym.StepEnum.COMBAT_DECLARE_BLOCKERS and any(
-            p.attacking for p in (*obs.agent_permanents, *obs.opponent_permanents)
-        )
+        any_attacking = any(p.attacking for p in (*obs.agent_permanents, *obs.opponent_permanents))
+        in_attackers = step == managym.StepEnum.COMBAT_DECLARE_ATTACKERS and any_attacking
+        in_blockers = step == managym.StepEnum.COMBAT_DECLARE_BLOCKERS and any_attacking
         in_opp_end = (not is_own_turn) and step == managym.StepEnum.ENDING_END and not obs.stack_objects
-        if not (in_blockers or in_opp_end):
+        if not (in_attackers or in_blockers or in_opp_end):
             return pass_idx
         cands = _collect_instant_options(
-            obs, knowledge=self._knowledge, in_blockers_window=in_blockers, in_opp_end=in_opp_end
+            obs,
+            knowledge=self._knowledge,
+            in_attackers_window=in_attackers,
+            in_blockers_window=in_blockers,
+            in_opp_end=in_opp_end,
         )
         if not cands:
             return pass_idx
@@ -484,7 +495,7 @@ class JaceHeuristic:
             return choose_via_1ply(
                 env,
                 obs,
-                candidates=[*cands[:_MAX_INSTANT_LOOKAHEAD], pass_idx],
+                candidates=[pass_idx, *cands[:_MAX_INSTANT_LOOKAHEAD]],
                 fast_choose=self.select_action,
                 resolve_combat_damage=in_blockers,
             )

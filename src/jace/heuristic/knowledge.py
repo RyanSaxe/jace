@@ -110,6 +110,8 @@ class CardProfile:
     mana_outputs: tuple[ColorVec, ...]
     produces_any_color: bool
     polarity: Polarity
+    trigger_polarity: Polarity
+    board_bonus: float
     is_combat_trick: bool
     requires_in_combat_target: bool
     requires_no_counters_target: bool
@@ -368,6 +370,50 @@ def _parse_abilities(raw: dict[str, object], *, is_equipment: bool) -> tuple[Abi
     return tuple(abilities)
 
 
+def _is_self_etb_condition(condition: object) -> bool:
+    if not isinstance(condition, dict):
+        return False
+    etb = condition.get("EntersTheBattlefield")
+    return isinstance(etb, dict) and etb.get("subject") == "This"
+
+
+def _parse_triggers(raw: dict[str, object]) -> tuple[Polarity, float]:
+    abilities = raw.get("abilities")
+    pols: set[Polarity] = set()
+    bonus = 0.0
+    for entry in abilities if isinstance(abilities, list) else ():
+        trig = entry.get("Triggered") if isinstance(entry, dict) else None
+        if not isinstance(trig, dict):
+            continue
+        pol, _ = _classify_effect_list(trig.get("effects"), is_negative_aura=False)
+        if pol != "neutral":
+            pols.add(pol)
+        if not _is_self_etb_condition(trig.get("condition")):
+            bonus += 0.85 if pol in {"proactive", "harmful", "beneficial"} else 0.4
+    return _merge_polarities(pols), min(bonus, 2.2)
+
+
+def _compute_board_bonus(
+    *,
+    is_land: bool,
+    is_vehicle: bool,
+    mana_outputs: tuple[ColorVec, ...],
+    produces_any_color: bool,
+    trigger_bonus: float,
+    activated_abilities: tuple[AbilityProfile, ...],
+) -> float:
+    if is_land:
+        return 0.0
+    bonus = trigger_bonus
+    if mana_outputs or produces_any_color:
+        bonus += 0.6
+    if is_vehicle:
+        bonus += 0.55
+    useful_act = sum(1 for ab in activated_abilities if not ab.is_equip and (ab.is_mana_sink or ab.is_combat_pump))
+    bonus += min(0.8, 0.35 * useful_act)
+    return min(bonus, 2.8)
+
+
 def _compile_card_profile(raw: dict[str, object]) -> CardProfile:
     types_obj = raw.get("types")
     raw_types = types_obj.get("types") if isinstance(types_obj, dict) else ()
@@ -378,6 +424,7 @@ def _compile_card_profile(raw: dict[str, object]) -> CardProfile:
     statics_list = statics if isinstance(statics, list) else ()
     is_aura = "Aura" in subtypes
     is_equipment = "Equipment" in subtypes
+    is_land = "Land" in type_list
     is_instant = "Instant" in type_list
     effects = raw.get("spell_effects")
     has_neg_static = any(
@@ -385,15 +432,25 @@ def _compile_card_profile(raw: dict[str, object]) -> CardProfile:
         for item in statics_list
     )
     pol, is_eot = _classify_effect_list(effects, is_negative_aura=is_aura and has_neg_static)
+    trig_pol, trig_bonus = _parse_triggers(raw)
     in_combat, no_counters, own_land, can_player = _scan_target_predicates(
-        {"effects": effects, "targeting": raw.get("targeting")}
+        {"effects": effects, "targeting": raw.get("targeting"), "abilities": raw.get("abilities")}
     )
     outputs, any_color = _parse_mana_outputs(raw)
+    activated = _parse_abilities(raw, is_equipment=is_equipment)
     has_modal = isinstance(effects, list) and any(isinstance(item, dict) and "Modal" in item for item in effects)
     enters_tapped = any(isinstance(item, dict) and "EntersTapped" in item for item in statics_list)
+    board_bonus = _compute_board_bonus(
+        is_land=is_land,
+        is_vehicle="Vehicle" in subtypes,
+        mana_outputs=outputs,
+        produces_any_color=any_color,
+        trigger_bonus=trig_bonus,
+        activated_abilities=activated,
+    )
     return CardProfile(
         name=str(raw.get("name", "")),
-        is_land="Land" in type_list,
+        is_land=is_land,
         is_creature="Creature" in type_list,
         is_instant=is_instant,
         is_sorcery="Sorcery" in type_list,
@@ -404,13 +461,15 @@ def _compile_card_profile(raw: dict[str, object]) -> CardProfile:
         mana_outputs=outputs,
         produces_any_color=any_color,
         polarity=pol,
+        trigger_polarity=trig_pol,
+        board_bonus=board_bonus,
         is_combat_trick=is_instant and is_eot and pol == "beneficial",
         requires_in_combat_target=in_combat,
         requires_no_counters_target=no_counters,
         targets_own_land=own_land,
         can_target_player=can_player,
         has_modal=has_modal,
-        activated_abilities=_parse_abilities(raw, is_equipment=is_equipment),
+        activated_abilities=activated,
     )
 
 

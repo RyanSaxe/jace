@@ -67,6 +67,12 @@ def test_card_knowledge_compiles_tla_polarities_and_flags() -> None:
     assert knowledge["Heartless Act"].has_modal is True
     assert knowledge["Heartless Act"].requires_no_counters_target is True
 
+    # Triggered abilities & compiled board_bonus (v2)
+    assert knowledge["Invasion Submersible"].trigger_polarity == "harmful"
+    assert knowledge["Invasion Submersible"].board_bonus > 0.4
+    for engine in ("Sokka, Lateral Strategist", "Earth King's Lieutenant", "Fire Lord Sozin"):
+        assert knowledge[engine].board_bonus > 0.5, engine
+
 
 def test_mana_solver_handles_colors_hybrids_and_pool() -> None:
     # Cost: {W/U}{U}{1} (mana value 3)
@@ -134,6 +140,14 @@ def test_solve_blocks_finds_double_block_and_respects_evasion() -> None:
     ground = _creature(31, power=3, toughness=3)
     plan_fly, _ = solve_blocks([flyer], [ground], def_life=20, atk_life=20)
     assert plan_fly == {}
+
+    # With next-turn lethal on board (counter-lethal), defender double-blocks 5/5 menace to stay safely alive.
+    sozin = _creature(40, power=5, toughness=5, menace=True, value=12.5)
+    archers = _creature(41, power=3, toughness=1, value=5.0)
+    sol1 = _creature(42, power=2, toughness=2, value=4.4)
+    sol2 = _creature(43, power=2, toughness=2, value=4.4)
+    plan_lethal, _ = solve_blocks([sozin, archers], [sol1, sol2], def_life=9, atk_life=4, def_counter_lethal=True)
+    assert plan_lethal == {42: 40, 43: 40}
 
 
 @pytest.mark.parametrize("use_lookahead", [False, True])

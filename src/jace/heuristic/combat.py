@@ -18,12 +18,14 @@ if TYPE_CHECKING:
 
     import managym
 
-_MAX_ATTACKERS_SEARCH = 4
+_MAX_ATTACKERS_SEARCH = 5
 _MAX_BLOCKERS_SEARCH = 5
 _MAX_BLOCKERS_PER_ATTACKER = 2
+_MAX_BLOCK_NODES = 1200
 _MENACE_MIN_BLOCKERS = 2
 _VIGILANCE_ATTACK_MIN = -0.45
 _STANDARD_ATTACK_MIN = -0.15
+_COUNTER_LETHAL_LIFE_MULT = 3.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +195,7 @@ def _score_block_assignment(
     *,
     def_life: int,
     atk_life: int,
+    life_scale: float = 1.0,
 ) -> float:
     base_life_diff = life_value(def_life) - life_value(atk_life)
     total_dmg = 0
@@ -214,7 +217,7 @@ def _score_block_assignment(
     new_def_life = def_life - total_dmg + def_gain
     new_atk_life = atk_life + atk_gain
     life_delta = (life_value(new_def_life) - life_value(new_atk_life)) - base_life_diff
-    return board_delta + life_delta
+    return board_delta + life_delta * life_scale
 
 
 @dataclass
@@ -223,25 +226,40 @@ class _BlockSearchState:
     blockers: list[CreatureStats]
     def_life: int
     atk_life: int
+    life_scale: float
     groups: list[list[CreatureStats]]
     current: dict[int, int]
     best_score: float
     best_map: dict[int, int]
+    nodes: int = 0
+
+
+def _eval_block_leaf(state: _BlockSearchState) -> None:
+    state.nodes += 1
+    score = _score_block_assignment(
+        state.attackers,
+        state.groups,
+        def_life=state.def_life,
+        atk_life=state.atk_life,
+        life_scale=state.life_scale,
+    )
+    if score > state.best_score:
+        state.best_score = score
+        state.best_map = dict(state.current)
 
 
 def _search_blocks(state: _BlockSearchState, blk_idx: int) -> None:
+    if state.nodes >= _MAX_BLOCK_NODES:
+        return
     if blk_idx == len(state.blockers):
-        score = _score_block_assignment(state.attackers, state.groups, def_life=state.def_life, atk_life=state.atk_life)
-        if score > state.best_score:
-            state.best_score = score
-            state.best_map = dict(state.current)
+        _eval_block_leaf(state)
         return
     blk = state.blockers[blk_idx]
     _search_blocks(state, blk_idx + 1)
     for atk_idx, atk in enumerate(state.attackers):
-        if atk.flying and not (blk.flying or blk.reach):
-            continue
-        if len(state.groups[atk_idx]) >= _MAX_BLOCKERS_PER_ATTACKER:
+        if state.nodes >= _MAX_BLOCK_NODES:
+            return
+        if (atk.flying and not (blk.flying or blk.reach)) or len(state.groups[atk_idx]) >= _MAX_BLOCKERS_PER_ATTACKER:
             continue
         state.groups[atk_idx].append(blk)
         state.current[blk.perm_id] = atk.perm_id
@@ -256,18 +274,21 @@ def solve_blocks(
     *,
     def_life: int,
     atk_life: int,
+    def_counter_lethal: bool = False,
 ) -> tuple[dict[int, int], float]:
     atks = sorted(attackers, key=lambda a: (a.power * (2 if a.double_strike else 1), a.value), reverse=True)[
         :_MAX_ATTACKERS_SEARCH
     ]
     blks = sorted(blockers, key=lambda b: (b.value, b.power), reverse=True)[:_MAX_BLOCKERS_SEARCH]
+    life_scale = _COUNTER_LETHAL_LIFE_MULT if def_counter_lethal else 1.0
     groups: list[list[CreatureStats]] = [[] for _ in atks]
-    base_score = _score_block_assignment(atks, groups, def_life=def_life, atk_life=atk_life)
+    base_score = _score_block_assignment(atks, groups, def_life=def_life, atk_life=atk_life, life_scale=life_scale)
     state = _BlockSearchState(
         attackers=atks,
         blockers=blks,
         def_life=def_life,
         atk_life=atk_life,
+        life_scale=life_scale,
         groups=groups,
         current={},
         best_score=base_score,
@@ -286,7 +307,24 @@ def _compute_block_plan(obs: managym.Observation) -> dict[int, int]:
     ]
     if not attackers or not blockers:
         return {}
-    plan, _ = solve_blocks(attackers, blockers, def_life=int(obs.agent.life), atk_life=int(obs.opponent.life))
+    my_counter = [
+        extract_stats(p)
+        for p in obs.agent_permanents
+        if p.characteristics.card_types.is_creature and not p.characteristics.keywords.defender
+    ]
+    opp_back = [
+        extract_stats(p)
+        for p in obs.opponent_permanents
+        if p.characteristics.card_types.is_creature and not p.tapped and not p.attacking
+    ]
+    counter_lethal = _is_lethal_alpha(my_counter, opp_back, opp_life=int(obs.opponent.life))
+    plan, _ = solve_blocks(
+        attackers,
+        blockers,
+        def_life=int(obs.agent.life),
+        atk_life=int(obs.opponent.life),
+        def_counter_lethal=counter_lethal,
+    )
     return plan
 
 
@@ -466,12 +504,16 @@ def _select_profitable_attackers(
     return chosen
 
 
-def _pick_attacker_set(obs: managym.Observation) -> set[int]:
+def _pick_attacker_set(obs: managym.Observation, *, offered_id: int | None = None) -> set[int]:
     my_ready = [
         extract_stats(p)
         for p in obs.agent_permanents
         if p.characteristics.card_types.is_creature
-        and (p.attacking or (not p.tapped and not p.is_summoning_sick and not p.characteristics.keywords.defender))
+        and (
+            int(p.id) == offered_id
+            or p.attacking
+            or (not p.tapped and not p.is_summoning_sick and not p.characteristics.keywords.defender)
+        )
     ]
     if not my_ready:
         return set()
@@ -508,7 +550,7 @@ def choose_attacker_action(
                 atk_id = int(act.focus[0])
         else:
             no_idx = idx
-    plan = _pick_attacker_set(obs) if cached_plan is None else cached_plan
+    plan = _pick_attacker_set(obs, offered_id=atk_id) if cached_plan is None else cached_plan
     if yes_idx is None or no_idx is None or atk_id is None:
         return 0, plan
     return (yes_idx if atk_id in plan else no_idx), plan

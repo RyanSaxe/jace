@@ -12,10 +12,10 @@ from typing import TYPE_CHECKING
 
 import managym
 
+from jace.heuristic.knowledge import load_card_knowledge
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-_POST_COMBAT_PHASES = (managym.PhaseEnum.POSTCOMBAT_MAIN, managym.PhaseEnum.ENDING)
 
 _WIN_SCORE = 1000.0
 _LOW_LIFE_THRESHOLD = 8
@@ -50,7 +50,9 @@ def life_value(life: int) -> float:
     low = min(life, _LOW_LIFE_THRESHOLD)
     mid = max(0, min(life, _HIGH_LIFE_THRESHOLD) - _LOW_LIFE_THRESHOLD)
     high = max(0, life - _HIGH_LIFE_THRESHOLD)
-    return low * 1.75 + mid * 0.55 + high * 0.25
+    # Quadratic danger curve as life drops toward lethal (inspired by native-v4).
+    deficit = (_HIGH_LIFE_THRESHOLD - min(life, _HIGH_LIFE_THRESHOLD)) / _HIGH_LIFE_THRESHOLD
+    return low * 1.85 + mid * 0.55 + high * 0.22 - 3.0 * deficit * deficit
 
 
 def _keyword_bonus(kw: object, *, power: int) -> float:
@@ -86,26 +88,34 @@ def score_creature(
 def score_permanent(perm: managym.Permanent, *, attached_count: int = 0) -> float:
     ch = perm.characteristics
     ctypes = ch.card_types
+    prof = load_card_knowledge().get(ch.name)
+    bonus = 0.0 if prof is None else prof.board_bonus
     if ctypes.is_creature:
-        return score_creature(
-            power=int(ch.power),
-            toughness=int(ch.toughness),
-            keywords=ch.keywords,
-            damage=int(perm.damage),
-            tapped=bool(perm.tapped),
-            mana_value=int(perm.mana_value),
-            attached_count=attached_count,
+        return (
+            score_creature(
+                power=int(ch.power),
+                toughness=int(ch.toughness),
+                keywords=ch.keywords,
+                damage=int(perm.damage),
+                tapped=bool(perm.tapped),
+                mana_value=int(perm.mana_value),
+                attached_count=attached_count,
+            )
+            + bonus
         )
     if ctypes.is_land:
         return 0.0
     if ctypes.is_planeswalker:
         loyalty = 0 if ch.printed_loyalty is None else int(ch.printed_loyalty)
-        return 3.5 + 0.35 * loyalty
+        return 3.5 + 0.35 * loyalty + bonus
+    mv = int(perm.mana_value)
+    attached_discount = 0.5 if perm.attached_to is not None else 0.0
     if ctypes.is_artifact:
-        return 0.95 if not perm.is_token else 0.75
+        base = 0.75 if perm.is_token else (1.0 + 0.55 * mv)
+        return max(0.35, base + bonus - attached_discount)
     if ctypes.is_enchantment:
-        return 1.05
-    return 0.5
+        return max(0.35, 1.0 + 0.55 * mv + bonus - attached_discount)
+    return 0.5 + bonus
 
 
 def _attachment_counts(permanents: Sequence[managym.Permanent]) -> dict[int, int]:
@@ -123,7 +133,7 @@ def _board_side_score(
     hand_size: int,
     life: int,
     is_active: bool,
-    before_postcombat: bool = False,
+    in_combat: bool = False,
 ) -> float:
     attachments = _attachment_counts(permanents)
     land_count = 0
@@ -139,8 +149,9 @@ def _board_side_score(
             score += score_permanent(perm, attached_count=attachments.get(int(perm.id), 0))
     score += 1.05 * min(land_count, _LAND_SOFT_CAP) + 0.15 * max(0, land_count - _LAND_SOFT_CAP)
     score += 1.45 * min(hand_size, _HAND_SOFT_CAP) + 0.55 * max(0, hand_size - _HAND_SOFT_CAP)
-    if is_active and before_postcombat and hand_size > 0:
-        score += 0.55 * untapped_lands
+    # Smooth untapped-land credit: zero in own main phases (no hand_size cliff), small in combat/opp turn.
+    if is_active and in_combat:
+        score += 0.18 * untapped_lands
     elif not is_active:
         score += 0.12 * untapped_lands
     return score
@@ -163,20 +174,20 @@ def evaluate_board(obs: managym.Observation, *, viewer_id: int | None = None) ->
         viewer_won = bool(obs.won) if agent_is_viewer else not bool(obs.won)
         return _WIN_SCORE if viewer_won else -_WIN_SCORE
 
-    before_m2 = obs.turn.phase not in _POST_COMBAT_PHASES
+    in_combat = obs.turn.phase == managym.PhaseEnum.COMBAT
     my_score = _board_side_score(
         obs.agent_permanents,
         hand_size=_hand_count(obs.agent),
         life=int(obs.agent.life),
         is_active=bool(obs.agent.is_active),
-        before_postcombat=before_m2,
+        in_combat=in_combat,
     )
     opp_score = _board_side_score(
         obs.opponent_permanents,
         hand_size=_hand_count(obs.opponent),
         life=int(obs.opponent.life),
         is_active=bool(obs.opponent.is_active),
-        before_postcombat=before_m2,
+        in_combat=in_combat,
     )
     diff = my_score - opp_score
     return diff if agent_is_viewer else -diff

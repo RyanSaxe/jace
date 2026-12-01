@@ -133,10 +133,10 @@ def choose_legend_rule(obs: managym.Observation) -> int:
 
 def choose_pay_or_not(obs: managym.Observation) -> int:
     actions = obs.action_space.actions
-    tap = next((i for i, a in enumerate(actions) if a.action_type == managym.ActionEnum.TAP_FOR_COST), None)
-    if tap is not None:
-        return tap
-    return next((i for i, a in enumerate(actions) if a.action_type == managym.ActionEnum.PAY_COST), 0)
+    pay = next((i for i, a in enumerate(actions) if a.action_type == managym.ActionEnum.PAY_COST), None)
+    if pay is not None:
+        return pay
+    return next((i for i, a in enumerate(actions) if a.action_type == managym.ActionEnum.TAP_FOR_COST), 0)
 
 
 __all__ = [
