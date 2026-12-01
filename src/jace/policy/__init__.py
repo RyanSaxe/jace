@@ -13,10 +13,11 @@ from jace.policy.prepare import (
     prepare_batch,
     reference_distribution,
 )
-from jace.policy.spec import ObservationSpec, PolicySpec
+from jace.policy.spec import BackboneKind, ObservationSpec, PolicySpec
 
 __all__ = (
     "BUNDLE_FORMAT_VERSION",
+    "BackboneKind",
     "BundleManifest",
     "InferenceBundle",
     "ObjectAttentionBlock",

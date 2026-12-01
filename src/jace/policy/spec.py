@@ -25,6 +25,7 @@ __all__ = (
     "PROGRAM_KINDS",
     "PROGRAM_TOKEN_KIND",
     "RANK_SCALE",
+    "BackboneKind",
     "ColumnKind",
     "ColumnReading",
     "LayoutSpec",
@@ -46,6 +47,7 @@ __all__ = (
 )
 
 type Array = np.ndarray
+type BackboneKind = Literal["legacy", "modern"]
 type ValueKind = Literal["categorical_wdl"]
 type ValueAggregation = Literal["masked_mean"]
 
@@ -350,6 +352,20 @@ class ObservationSpec:
         )
 
 
+def _parse_backbone(raw: object) -> BackboneKind:
+    if raw == "legacy":
+        return "legacy"
+    if raw == "modern":
+        return "modern"
+    msg = f"unsupported backbone {raw!r}; expected 'legacy' or 'modern'"
+    raise ValueError(msg)
+
+
+def _swiglu_hidden_dim(hidden_dim: int) -> int:
+    raw = (8 * hidden_dim) // 3
+    return max(64, ((raw + 32) // 64) * 64)
+
+
 @dataclass(frozen=True, slots=True)
 class PolicySpec:
     hidden_dim: int = 160
@@ -360,12 +376,17 @@ class PolicySpec:
     focus_film: bool = False
     stream_norm: bool = False
     definition_names: bool = False
+    backbone: BackboneKind = "legacy"
     value_kind: ValueKind = "categorical_wdl"
     value_aggregation: ValueAggregation = "masked_mean"
 
     @property
     def effective_feedforward_dim(self) -> int:
-        return self.feedforward_dim or self.num_attention_heads * self.hidden_dim
+        if self.feedforward_dim is not None:
+            return self.feedforward_dim
+        if self.backbone == "modern":
+            return _swiglu_hidden_dim(self.hidden_dim)
+        return self.num_attention_heads * self.hidden_dim
 
     def to_hypers(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -376,6 +397,7 @@ class PolicySpec:
             "focus_film": self.focus_film,
             "stream_norm": self.stream_norm,
             "definition_names": self.definition_names,
+            "backbone": self.backbone,
             "attention_layers": self.attention_layers,
             "hidden_dim": self.hidden_dim,
             "num_attention_heads": self.num_attention_heads,
@@ -398,6 +420,7 @@ class PolicySpec:
             focus_film=bool(raw.get("focus_film", False)),
             stream_norm=bool(raw.get("stream_norm", False)),
             definition_names=bool(raw.get("definition_names", True)),
+            backbone=_parse_backbone(raw.get("backbone", "legacy")),
         )
 
 

@@ -121,7 +121,7 @@ class JacePolicyProvider:
         if not spec.artifact:
             msg = "jace PolicySpec requires an artifact path"
             raise ValueError(msg)
-        unknown = set(spec.config) - {"deterministic"}
+        unknown = set(spec.config) - {"deterministic", "backbone"}
         if unknown:
             msg = f"Unknown jace policy config keys: {sorted(unknown)}"
             raise ValueError(msg)
@@ -129,6 +129,10 @@ class JacePolicyProvider:
         if not isinstance(deterministic, bool):
             msg = "jace policy config 'deterministic' must be a bool"
             raise TypeError(msg)
+        backbone = spec.config.get("backbone")
+        if backbone is not None and backbone not in ("legacy", "modern"):
+            msg = f"jace policy config 'backbone' must be 'legacy' or 'modern', got {backbone!r}"
+            raise ValueError(msg)
         return JacePolicy(Path(spec.artifact), deterministic=deterministic)
 
 

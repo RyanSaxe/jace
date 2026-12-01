@@ -51,6 +51,7 @@ _GAME_ERROR_POLICY = GameErrorPolicy(threshold=0.05, window=200, warmup=100, rec
 def add_full_data_rl_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--hidden-dim", type=int, default=160)
     parser.add_argument("--attention-layers", type=int, default=2)
+    parser.add_argument("--backbone", choices=("legacy", "modern"), default="legacy")
     parser.add_argument("--stream-norm", action="store_true", default=False)
     parser.add_argument("--no-stream-norm", dest="stream_norm", action="store_false")
     parser.add_argument("--focus-film", action="store_true", default=False)
@@ -67,6 +68,9 @@ def add_full_data_rl_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--collection-kl", type=float, default=0.1)
     parser.add_argument("--magnet-kl", type=float, default=0.01)
     parser.add_argument("--value-coef", type=float, default=1.0)
+    parser.add_argument("--z-loss-coef", type=float, default=0.0)
+    parser.add_argument("--critic-epochs", type=int, default=0)
+    parser.add_argument("--ppg-kl-coef", type=float, default=1.0)
     parser.add_argument("--schedule-kind", choices=("damped", "decay", "none"), default="decay")
     parser.add_argument("--schedule-decay", type=float, default=9.0)
     parser.add_argument("--ema", type=float, default=None)

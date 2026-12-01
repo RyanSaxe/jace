@@ -25,7 +25,7 @@ from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.deals import Deal, build_deals, build_human_deals
 from jace.forks.collect import ForkExample, concat_observation_batches
-from jace.policy import ObservationSpec, PolicyNet, PolicyScope, encode_observations, evaluate_observation
+from jace.policy import BackboneKind, ObservationSpec, PolicyNet, PolicyScope, encode_observations, evaluate_observation
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -125,14 +125,15 @@ class ActiveBranch:
     sampled_obs: list[tuple[managym.ObservationBatch, int]] | None = None
 
 
-def _init_batch_worker(init_spec: tuple[int, int, Path | None, bool, bool]) -> None:
-    hidden_dim, attention_layers, human_decks_path, stream_norm, focus_film = init_spec
+def _init_batch_worker(init_spec: tuple[int, int, Path | None, bool, bool, BackboneKind]) -> None:
+    hidden_dim, attention_layers, human_decks_path, stream_norm, focus_film, backbone = init_spec
     torch.set_num_threads(1)
     agent, obs_space = build_agent(
         hidden_dim=hidden_dim,
         attention_layers=attention_layers,
         stream_norm=stream_norm,
         focus_film=focus_film,
+        backbone=backbone,
         bucketed_shapes=True,
         live_tokens=False,
     )
@@ -485,6 +486,7 @@ class BatchedForkCollectorPool:
     _attention_layers: int
     _stream_norm: bool
     _focus_film: bool
+    _backbone: BackboneKind
     _num_workers: int
     _human_decks_path: Path | None
     _pool: ProcessPool | None
@@ -496,12 +498,14 @@ class BatchedForkCollectorPool:
         attention_layers: int,
         stream_norm: bool = False,
         focus_film: bool = False,
+        backbone: BackboneKind = "legacy",
         num_workers: int = 8,
         human_decks_path: Path | None = None,
     ) -> None:
         self._hidden_dim, self._attention_layers = hidden_dim, attention_layers
         self._num_workers = max(1, num_workers)
         self._stream_norm, self._focus_film = stream_norm, focus_film
+        self._backbone = backbone
         self._human_decks_path, self._pool = human_decks_path, None
 
     def __enter__(self) -> Self:
@@ -512,6 +516,7 @@ class BatchedForkCollectorPool:
                 self._human_decks_path,
                 self._stream_norm,
                 self._focus_film,
+                self._backbone,
             ),
         )
         self._pool = mp.get_context("spawn").Pool(self._num_workers, initializer=_init_batch_worker, initargs=initargs)
