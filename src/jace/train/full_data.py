@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import json
-import logging
 import re
 import sys
 from contextlib import ExitStack
@@ -49,7 +48,7 @@ from jace.eval import (
     summarize_paired_deals,
 )
 from jace.forks.audit import open_batched_fork_hook
-from jace.manabot_seam import load_checkpoint
+from jace.policy import ObservationSpec, PolicyNet, load_policy
 from jace.rl import (
     EmaWeights,
     SnapshotPool,
@@ -90,7 +89,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from jace.manabot_seam import ActorCritic, ObservationSpace
     from jace.rl import PrecisionKind
     from jace.rl.loop import CollectFn, UpdateCallback
     from jace.train.belief_stream import BeliefStreamTrainer
@@ -140,10 +138,10 @@ def _evaluate_configured_opponents(
 
 
 def _evaluate_full_data(
-    agent: ActorCritic,
-    baseline: ActorCritic,
+    agent: PolicyNet,
+    baseline: PolicyNet,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     layout: RunLayout,
     iteration: int,
     held_out_deals: Sequence[Deal],
@@ -262,7 +260,7 @@ def _init_training_state(
     cfg: FullDataConfig,
     *,
     layout: RunLayout,
-    agent: ActorCritic,
+    agent: PolicyNet,
     optimizer: torch.optim.Optimizer,
     pool: SnapshotPool | None,
     ema_weights: EmaWeights | None,
@@ -278,7 +276,7 @@ def _init_training_state(
         )
         return done + 1
     if cfg.init_checkpoint is not None:
-        agent.load_state_dict(load_checkpoint(str(cfg.init_checkpoint))[0].state_dict())
+        agent.load_state_dict(load_policy(cfg.init_checkpoint)[0].state_dict())
         if ema_weights is not None:
             ema_weights.sync_from(agent)
     return 1
@@ -294,8 +292,8 @@ def _open_collector_for_session(
     cfg: FullDataConfig,
     *,
     catalog: HumanDeckCatalog,
-    obs_space: ObservationSpace,
-    agent: ActorCritic,
+    obs_space: ObservationSpec,
+    agent: PolicyNet,
     layout: RunLayout,
     collect_precision: PrecisionKind,
     curriculum_pools: tuple[tuple[int, int, frozenset[str]], ...],
@@ -311,7 +309,6 @@ def _open_collector_for_session(
                     steps_per_env=cfg.steps_per_env,
                     hidden_dim=cfg.hidden_dim,
                     attention_layers=cfg.attention_layers,
-                    decision_memory=cfg.decision_memory,
                     stream_norm=cfg.stream_norm,
                     focus_film=cfg.focus_film,
                     seed=cfg.seed,
@@ -359,7 +356,7 @@ def _handle_eval_or_resume(
     *,
     cfg: FullDataConfig,
     layout: RunLayout,
-    agent: ActorCritic,
+    agent: PolicyNet,
     optimizer: torch.optim.Optimizer,
     pool: SnapshotPool | None,
     ema_weights: EmaWeights | None,
@@ -385,7 +382,7 @@ def _make_update_callback(
     *,
     cfg: FullDataConfig,
     layout: RunLayout,
-    agent: ActorCritic,
+    agent: PolicyNet,
     optimizer: torch.optim.Optimizer,
     pool: SnapshotPool | None,
     ema_weights: EmaWeights | None,
@@ -416,7 +413,6 @@ def _make_update_callback(
 
 
 def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
-    logging.getLogger("manabot").setLevel(logging.WARNING)
     _validate_eval_opponents(cfg)
     torch.manual_seed(cfg.seed)
     catalog = load_human_deck_catalog(cfg.decks_path)
@@ -435,7 +431,6 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
     agent, obs_space = build_agent(
         hidden_dim=cfg.hidden_dim,
         attention_layers=cfg.attention_layers,
-        decision_memory=cfg.decision_memory,
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         bucketed_shapes=True,
@@ -558,7 +553,6 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
             cfg.fork,
             hidden_dim=cfg.hidden_dim,
             attention_layers=cfg.attention_layers,
-            decision_memory=cfg.decision_memory,
             stream_norm=cfg.stream_norm,
             focus_film=cfg.focus_film,
             decks_path=cfg.decks_path,

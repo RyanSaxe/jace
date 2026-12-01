@@ -1,10 +1,10 @@
-"""Self-play reinforcement learning update step and training loop on `manabot` ActorCritic.
+"""Self-play reinforcement learning update step and training loop on `jace.policy.PolicyNet`.
 
-Bridges upstream `manabot` collection (`AdmittedRollout`, `ActorCritic`) to Jace's pure
-RL math (`credit`, `select`, `losses`, `pool`, `diagnostics`) without importing any
-upstream learner update or recipe module. Separate `collect_device` and `learn_device`
-settings let Apple Silicon runs collect on CPU streams while updating on MPS with
-length-bucketed minibatches and once-per-epoch catalog program encoding.
+Bridges Jace's native `managym.VectorEnv` rollout collector (`jace.rl.rollout`) to pure
+RL math (`credit`, `select`, `losses`, `pool`, `diagnostics`) with zero upstream `manabot`
+imports. Separate `collect_device` and `learn_device` settings let Apple Silicon runs
+collect on CPU streams while updating on MPS with length-bucketed minibatches and
+once-per-epoch catalog program encoding.
 """
 
 from __future__ import annotations
@@ -17,21 +17,11 @@ from typing import TYPE_CHECKING, Literal, Protocol
 import numpy as np
 import torch
 
-from jace.manabot_seam import (
-    AdmittedRollout,
-    CollectionSession,
-    Collector,
-    Match,
-    MatchConfig,
-    Reward,
-    RewardConfig,
-    RolloutBatch,
-    catalog_programs,
-    close_collector,
-    collect,
-    collect_pair,
-    on_device,
-    open_collector,
+from jace.policy import (
+    ObservationSpec,
+    PolicyNet,
+    move_to_device,
+    observation_row_sizes,
     reference_distribution,
 )
 from jace.rl.credit import CreditFn, Trajectory, standardize_advantages
@@ -51,6 +41,13 @@ from jace.rl.pool import (
     update_snapshot_pool,
 )
 from jace.rl.prefetch import RolloutScheduler
+from jace.rl.rollout import (
+    DeckSource,
+    RolloutBatch,
+    RolloutCollector,
+    RolloutCollectorConfig,
+    collect_snapshot_rollout,
+)
 from jace.rl.schedules import current_optimizer_lr, set_optimizer_lr
 from jace.rl.select import SelectFn, bucketed_minibatch_order, training_row_indexes
 
@@ -58,8 +55,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
     from torch.optim import Optimizer
-
-    from jace.manabot_seam import ActorCritic, ObservationSpace, UniformDecks
 
 __all__ = (
     "AuxLossFn",
@@ -76,22 +71,16 @@ __all__ = (
 )
 
 _SCALAR_TARGET_NDIM = 2
-_CROSS_BALANCED_STRIDE = 4
 _METRIC_KEYS = ("policy_loss", "value_loss", "collection_kl", "magnet_kl", "entropy", "clip_fraction", "grad_norm")
-_collect_rollout: Callable[..., RolloutBatch] = collect
-_collect_pair_rollout: Callable[..., tuple[RolloutBatch, RolloutBatch]] = collect_pair
-_open_collector: Callable[..., Collector] = open_collector
 
 type UpdateCallback = Callable[[StepRecord], None]
 type LossScheduleFn = Callable[[int], tuple[float, float, LossFn]]
 type AuxLossFn = Callable[[], torch.Tensor | None]
-type PrepareAuxFn = Callable[[ActorCritic, int], AuxLossFn | None]
+type PrepareAuxFn = Callable[[PolicyNet, int], AuxLossFn | None]
 
 
 class CollectFn(Protocol):
-    def __call__(
-        self, agent: ActorCritic, *, opponent_entry: SnapshotEntry | None, update_idx: int
-    ) -> RolloutBatch: ...
+    def __call__(self, agent: PolicyNet, *, opponent_entry: SnapshotEntry | None, update_idx: int) -> RolloutBatch: ...
 
 
 def _apply_precision(precision: PrecisionKind, device: torch.device) -> None:
@@ -106,77 +95,20 @@ def _forward_autocast(precision: PrecisionKind, device: torch.device) -> Abstrac
     return nullcontext()
 
 
-def _bootstrap_values(
-    agent: ActorCritic,
-    rollout: AdmittedRollout,
-    *,
-    device: torch.device,
-    chunk_size: int,
-    precision: PrecisionKind = "float32",
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    values: list[torch.Tensor] = []
-    outcomes: list[torch.Tensor] = []
-    was_training = agent.training
-    agent.eval()
-    try:
-        with torch.no_grad(), _forward_autocast(precision, device):
-            for obs in rollout.next_observations(device, chunk_size):
-                _, raw_value = agent.forward_distribution(obs)
-                raw_value = raw_value.float()
-                if agent.config.value_kind == "categorical_wdl":
-                    probs = raw_value.softmax(dim=-1)
-                    values.append((probs[:, 2] - probs[:, 0]).cpu())
-                    outcomes.append(probs.cpu())
-                else:
-                    values.append(raw_value.squeeze(-1).cpu())
-    finally:
-        if was_training:
-            agent.train()
-    return torch.cat(values, dim=0), (torch.cat(outcomes, dim=0) if outcomes else None)
-
-
-def _trajectory_from_batch(
-    batch: RolloutBatch, *, next_value: torch.Tensor, next_outcomes: torch.Tensor | None
-) -> Trajectory:
-    outcome_probs = (
-        None
-        if batch.outcome_probabilities is None
-        else torch.as_tensor(batch.outcome_probabilities, dtype=torch.float32)
-    )
-    return Trajectory(
-        rewards=torch.as_tensor(batch.rewards, dtype=torch.float32),
-        values=torch.as_tensor(batch.values, dtype=torch.float32),
-        dones=torch.as_tensor(batch.dones, dtype=torch.bool),
-        next_value=next_value,
-        outcome_probs=outcome_probs,
-        next_outcome_probs=next_outcomes,
-    )
-
-
 @contextmanager
 def _epoch_catalog_cache(
-    agent: ActorCritic, optimizer: Optimizer, *, device: torch.device, max_grad_norm: float
-) -> Generator[tuple[torch.Tensor, torch.Tensor] | None]:
+    agent: PolicyNet, optimizer: Optimizer, *, max_grad_norm: float
+) -> Generator[tuple[torch.Tensor, torch.Tensor]]:
     # Encode the semantic catalog once per epoch and accumulate gradients across minibatches.
-    semantic = agent.semantic_cards
-    if semantic is None:
-        yield None
-        return
-    tokens_np = semantic.get_buffer("tokens").detach().cpu().numpy()
-    lengths_np = semantic.get_buffer("lengths").detach().cpu().numpy()
-    full_defs = semantic.definitions(on_device(catalog_programs(tokens_np, lengths_np), device))
+    full_defs = agent.encode_full_catalog()
     defs_leaf = full_defs.detach().clone()
     defs_leaf.requires_grad = True
     defs_grad = torch.zeros_like(defs_leaf)
-
-    def _cached_definitions(_programs: object) -> torch.Tensor:
-        return defs_leaf
-
-    semantic.__dict__["definitions"] = _cached_definitions
+    agent.set_epoch_program_leaf(defs_leaf)
     try:
         yield defs_leaf, defs_grad
     finally:
-        semantic.__dict__.pop("definitions", None)
+        agent.set_epoch_program_leaf(None)
     if float(defs_grad.abs().sum().item()) > 0.0:
         optimizer.zero_grad(set_to_none=True)
         full_defs.backward(defs_grad)
@@ -185,13 +117,13 @@ def _epoch_catalog_cache(
 
 
 def _minibatch_step(
-    agent: ActorCritic,
+    agent: PolicyNet,
     optimizer: Optimizer,
     *,
     batch: PolicyBatch,
     loss_fn: LossFn,
     max_grad_norm: float,
-    catalog_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+    catalog_pair: tuple[torch.Tensor, torch.Tensor],
     aux_loss: AuxLossFn | None = None,
     grad_tracker: GradientAgreementTracker | None = None,
 ) -> tuple[dict[str, float], float]:
@@ -201,11 +133,10 @@ def _minibatch_step(
         aux = aux_loss()
         if aux is not None:
             total = total + aux.to(device=total.device).to(dtype=total.dtype)
-    if catalog_pair is not None:
-        catalog_pair[0].grad = None
+    catalog_pair[0].grad = None
     optimizer.zero_grad(set_to_none=True)
     total.backward()
-    if catalog_pair is not None and catalog_pair[0].grad is not None:
+    if catalog_pair[0].grad is not None:
         catalog_pair[1].add_(catalog_pair[0].grad)
     if grad_tracker is not None:
         grad_tracker.accumulate(agent.parameters())
@@ -222,99 +153,56 @@ def _minibatch_step(
     return metrics, grad_norm
 
 
-def _collect_against_snapshot(
-    agent: ActorCritic,
-    opponent: ActorCritic,
-    *,
-    entry: SnapshotEntry,
-    obs_space: ObservationSpace,
-    deck_source: UniformDecks,
-    reward: Reward,
-    config: TrainConfig,
-    seed: int,
-    rng: np.random.Generator,
-) -> RolloutBatch:
-    load_snapshot(opponent, entry)
-    opponent.to(torch.device(config.collect_device))
-    opponent.cache_programs()
-    players = deck_source.players()
-    hero, villain = players[int(rng.integers(0, len(players)))], players[int(rng.integers(0, len(players)))]
-    disclosure: Literal["open", "closed"] = "open" if deck_source.decklists == "open" else "closed"
-    match = Match(MatchConfig.from_players(hero, villain, decklists=disclosure))
-    curriculum: Literal["cross-balanced", "fixed"] = (
-        "cross-balanced" if config.num_envs % _CROSS_BALANCED_STRIDE == 0 else "fixed"
-    )
-    collector = _open_collector(
-        obs_space,
-        match,
-        reward,
-        num_envs=config.num_envs,
-        seed=seed,
-        opponent_mode="learning",
-        opponent_agent=opponent,
-        numerics=CollectionSession(device=config.collect_device, seed=seed, precision=config.precision),
-        learning_seats="both",
-        matchup_curriculum=curriculum,
-        batch_closure="complete-games",
-        workers=config.native_workers,
-    )
-    try:
-        return _collect_pair_rollout(collector, agent, config.steps_per_env)[0]
-    finally:
-        close_collector(collector)
-
-
 def _open_local_collector(
-    agent: ActorCritic,
+    agent: PolicyNet,
     *,
-    obs_space: ObservationSpace,
-    deck_source: UniformDecks,
+    obs_space: ObservationSpec,
+    deck_source: DeckSource,
     config: TrainConfig,
     enable_snapshots: bool,
-) -> tuple[Collector, CollectFn]:
-    reward = Reward(RewardConfig())
-    collector = _open_collector(
-        obs_space,
-        Match(deck_source.match_config()),
-        reward,
+) -> tuple[RolloutCollector, CollectFn]:
+    base_cfg = RolloutCollectorConfig(
         num_envs=config.num_envs,
         seed=config.seed,
-        opponent_mode="self",
-        numerics=CollectionSession(device=config.collect_device, seed=config.seed, precision=config.precision),
-        learning_seats="both",
-        batch_closure="complete-games",
-        deck_source=deck_source,
-        workers=config.native_workers,
+        collect_device=config.collect_device,
+        precision=config.precision,
+        native_workers=config.native_workers,
         games_path=config.games_path,
         record_fraction=config.record_fraction,
     )
+    collector = RolloutCollector(obs_space, base_cfg, deck_source=deck_source)
     frozen = copy.deepcopy(agent).to(config.collect_device).eval() if enable_snapshots else None
     collect_device = torch.device(config.collect_device)
     collect_rng = np.random.default_rng(config.seed + 202)
 
-    def _collect(agent: ActorCritic, *, opponent_entry: SnapshotEntry | None, update_idx: int) -> RolloutBatch:
-        agent.to(collect_device)
-        agent.eval()
-        agent.cache_programs()
+    def _collect(agent: PolicyNet, *, opponent_entry: SnapshotEntry | None, update_idx: int) -> RolloutBatch:
+        agent.to(collect_device).eval()
         if opponent_entry is not None and frozen is not None:
-            return _collect_against_snapshot(
+            load_snapshot(frozen, opponent_entry)
+            frozen.to(collect_device).eval()
+            snap_cfg = RolloutCollectorConfig(
+                num_envs=config.num_envs,
+                seed=config.seed + 10_000 + update_idx,
+                collect_device=config.collect_device,
+                precision=config.precision,
+                native_workers=config.native_workers,
+            )
+            return collect_snapshot_rollout(
                 agent,
                 frozen,
-                entry=opponent_entry,
-                obs_space=obs_space,
+                obs_spec=obs_space,
                 deck_source=deck_source,
-                reward=reward,
-                config=config,
-                seed=config.seed + 10_000 + update_idx,
+                cfg=snap_cfg,
+                steps_per_env=config.steps_per_env,
                 rng=collect_rng,
             )
-        return _collect_rollout(collector, agent, config.steps_per_env)
+        return collector.collect(agent, steps_per_env=config.steps_per_env)
 
     return collector, _collect
 
 
 def update_step(
-    agent: ActorCritic,
+    agent: PolicyNet,
     optimizer: Optimizer,
     *,
     batch: RolloutBatch,
@@ -327,22 +215,27 @@ def update_step(
     aux_loss: AuxLossFn | None = None,
     grad_tracker: GradientAgreementTracker | None = None,
 ) -> UpdateStats:
-    """Run one on-policy RL update over a collected `RolloutBatch`.
+    """Run one on-policy RL update over a collected complete-game `RolloutBatch`.
 
     Computes advantages and value targets with `credit`, selects policy rows with
     `select` while keeping every row for critic supervision, leaves advantages at their
-    raw win-probability scale unless `config.normalize_advantages` is set, admits
-    observations once, and runs `config.epochs` length-bucketed minibatch passes with
-    once-per-epoch semantic catalog encoding.
+    raw win-probability scale unless `config.normalize_advantages` is set, and runs
+    `config.epochs` length-bucketed minibatch passes with once-per-epoch semantic
+    catalog encoding.
     """
     device = torch.device(config.device)
     _apply_precision(config.precision, device)
     agent.to(device)
-    rollout = AdmittedRollout(agent, batch)
-    next_value, next_outcomes = _bootstrap_values(
-        agent, rollout, device=device, chunk_size=config.minibatch_size, precision=config.precision
+    targets = credit(
+        Trajectory(
+            rewards=torch.as_tensor(batch.rewards, dtype=torch.float32),
+            values=torch.as_tensor(batch.values, dtype=torch.float32),
+            dones=torch.as_tensor(batch.dones, dtype=torch.bool),
+            next_value=torch.zeros(1, dtype=torch.float32),
+            outcome_probs=torch.as_tensor(batch.outcome_probabilities, dtype=torch.float32),
+            next_outcome_probs=torch.zeros((1, 3), dtype=torch.float32),
+        )
     )
-    targets = credit(_trajectory_from_batch(batch, next_value=next_value, next_outcomes=next_outcomes))
     raw_flat = targets.raw_advantages.reshape(-1)
     selected_mask = select(raw_flat).bool()
     adv_flat = standardize_advantages(raw_flat, mask=selected_mask) if config.normalize_advantages else raw_flat
@@ -353,9 +246,7 @@ def update_step(
     )
     total_rows = int(batch.actions.size)
     active_indexes = training_row_indexes(selected_mask, filter_scope=config.filter_scope)
-    rollout.admit_rows(active_indexes, chunk_rows=config.minibatch_size)
-    raw_needs = batch.recorded.gather_needs(active_indexes)
-    row_sizes = None if raw_needs is None else raw_needs.sum(axis=1)
+    row_sizes = observation_row_sizes(batch.observations)[active_indexes]
     flat_actions = batch.actions.reshape(-1)
     totals = dict.fromkeys(_METRIC_KEYS, 0.0)
     steps = 0
@@ -367,24 +258,26 @@ def update_step(
             len(active_indexes), minibatch_size=config.minibatch_size, row_sizes=row_sizes, rng=rng
         )
         order = active_indexes[rel_order]
-        with (
-            _epoch_catalog_cache(agent, optimizer, device=device, max_grad_norm=config.max_grad_norm) as catalog_pair,
-            rollout.minibatches(order, config.minibatch_size, device) as minibatches,
-        ):
-            for idx, obs_t, rows in minibatches:
+        with _epoch_catalog_cache(agent, optimizer, max_grad_norm=config.max_grad_norm) as catalog_pair:
+            for start in range(0, len(order), config.minibatch_size):
+                idx = order[start : start + config.minibatch_size]
+                mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
+                obs_t = move_to_device(agent.prepare(mb_obs, include_programs=False), device)
                 with _forward_autocast(config.precision, device):
                     logits, value_output = agent.forward_distribution(obs_t)
                 logits, value_output = logits.float(), value_output.float()
-                ref = reference_distribution(rows.observation, config.reference)
+                width = int(logits.shape[-1])
+                ref = reference_distribution(mb_obs, config.reference, width=width)
+                beh_logs = batch.behavior_log_prob_matrix(idx, width=width)
                 policy_batch = PolicyBatch(
                     logits=logits,
                     value_output=value_output,
                     actions=torch.as_tensor(flat_actions[idx], dtype=torch.long, device=device),
                     advantages=adv_flat[idx].to(device),
                     value_targets=value_targets[idx].to(device),
-                    behavior_logs=torch.as_tensor(rows.log_probabilities, dtype=torch.float32, device=device),
+                    behavior_logs=torch.as_tensor(beh_logs, dtype=torch.float32, device=device),
                     reference_probs=torch.as_tensor(ref, dtype=torch.float32, device=device),
-                    legal_mask=rollout.legal(obs_t).bool(),
+                    legal_mask=obs_t.legal.bool(),
                     policy_mask=selected_mask[idx],
                 )
                 metrics, grad_norm = _minibatch_step(
@@ -425,11 +318,11 @@ def _resolve_update_loss(
 
 
 def train_self_play(
-    agent: ActorCritic,
+    agent: PolicyNet,
     optimizer: Optimizer,
     *,
-    obs_space: ObservationSpace,
-    deck_source: UniformDecks,
+    obs_space: ObservationSpec,
+    deck_source: DeckSource,
     credit: CreditFn,
     select: SelectFn,
     loss: LossFn,
@@ -454,7 +347,7 @@ def train_self_play(
     pool = resolve_snapshot_pool(snapshot_pool, config=config)
     ema = resolve_ema_weights(ema_weights, agent, config=config)
     grad_tracker = GradientAgreementTracker() if config.log_grad_agreement else None
-    collector: Collector | None = None
+    collector: RolloutCollector | None = None
     if collect_fn is None:
         collector, active_collect = _open_local_collector(
             agent, obs_space=obs_space, deck_source=deck_source, config=config, enable_snapshots=pool is not None
@@ -520,5 +413,5 @@ def train_self_play(
                     on_update(StepRecord(update_idx, stats, collect_s, learn_s, lr, tau, opp, grad_cosine, snap_wr))
     finally:
         if collector is not None:
-            close_collector(collector)
+            collector.close()
     return history

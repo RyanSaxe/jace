@@ -196,7 +196,7 @@ def _manabot_version() -> str:
     try:
         return importlib.metadata.version("manabot")
     except importlib.metadata.PackageNotFoundError:
-        return "unknown"
+        return "jace-native"
 
 
 def _read_git_head(git_dir: Path) -> str:

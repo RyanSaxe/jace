@@ -59,7 +59,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    from jace.manabot_seam import ObservationSpace, PolicyInference
+    from jace.policy import ObservationSpec, PolicyScope
 
 __all__ = (
     "SearchConfig",
@@ -324,7 +324,7 @@ def _spawn_branches(
 
 
 def _step_branches(
-    branches: Sequence[_SearchBranch], *, scope: PolicyInference, obs_space: ObservationSpace, config: SearchConfig
+    branches: Sequence[_SearchBranch], *, scope: PolicyScope, obs_space: ObservationSpec, config: SearchConfig
 ) -> None:
     limit = config.max_plies if config.horizon_plies is None else min(config.max_plies, config.horizon_plies)
     for _ in range(limit + 1):
@@ -355,8 +355,8 @@ def run_local_search(
     env: managym.Env,
     obs: managym.Observation,
     *,
-    scope: PolicyInference,
-    obs_space: ObservationSpace,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
     belief: BeliefState,
     config: SearchConfig,
     seed: int,

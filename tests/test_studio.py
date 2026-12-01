@@ -5,10 +5,10 @@ from pathlib import Path
 import managym
 import torch
 from fastapi.testclient import TestClient
-from manabot.backends.torch.checkpoint import save_checkpoint
 from managym.enums import ActionSpaceEnum
 
 from jace.collect.agent import build_agent
+from jace.policy import save_policy
 from jace.studio import StudioConfig, create_app
 from jace.studio.replay import serialize_observation
 
@@ -376,7 +376,7 @@ def _save_tiny_checkpoint(path: Path, *, seed: int) -> None:
     torch.manual_seed(seed)
     agent, obs_space = build_agent(hidden_dim=16, attention_layers=1)
     path.parent.mkdir(parents=True, exist_ok=True)
-    save_checkpoint(agent, obs_space, path, player_configs=None)
+    save_policy(agent, obs_space, path=path)
 
 
 def test_dynamic_metrics_config_tags_truthful_counts_and_global_checkpoints(tmp_path: Path) -> None:

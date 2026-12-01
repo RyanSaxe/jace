@@ -1,4 +1,4 @@
-"""Slim Jace-native v11 gameplay policy (`PolicyNet`) and `PolicyScope`.
+"""Slim Jace-native v11 gameplay policy (`PolicyNet`), `PolicyScope`, and observation eval.
 
 Implements Jace's full v11 one-token gameplay architecture directly on
 `managym.ObservationBatch` and `jace.cards.packed_gru` with zero `manabot`
@@ -40,6 +40,7 @@ __all__ = (
     "ObjectAttentionBlock",
     "PolicyNet",
     "PolicyScope",
+    "evaluate_observation",
 )
 
 _ILLEGAL_LOGIT = -1e8
@@ -236,6 +237,7 @@ class PolicyNet(nn.Module):
         self._lookup_cache: tuple[tuple[tuple[str, int, int], ...], LookupTables] | None = None
         self._program_cache: Tensor | None = None
         self._cache_versions: tuple[tuple[int, int], ...] = ()
+        self._epoch_program_leaf: Tensor | None = None
 
     @property
     def device(self) -> torch.device:
@@ -271,8 +273,7 @@ class PolicyNet(nn.Module):
             include_programs=include_programs,
         )
 
-    @torch.no_grad()
-    def cache_programs(self) -> None:
+    def encode_full_catalog(self) -> Tensor:
         full = self.lookup_tables().full_programs
         device = self.device
         moved = CatalogPrograms[Tensor](
@@ -285,12 +286,19 @@ class PolicyNet(nn.Module):
                 restore=torch.from_numpy(full.schedule.restore).to(device),
             ),
         )
-        self._program_cache = self.semantic_cards.encode_definitions(moved)
+        return self.semantic_cards.encode_definitions(moved)
+
+    @torch.no_grad()
+    def cache_programs(self) -> None:
+        self._program_cache = self.encode_full_catalog()
         self._cache_versions = self.parameter_versions()
 
     def clear_cache(self) -> None:
         self._program_cache = None
         self._cache_versions = ()
+
+    def set_epoch_program_leaf(self, leaf: Tensor | None) -> None:
+        self._epoch_program_leaf = leaf
 
     def _stream(self, name: str, x: Tensor) -> Tensor:
         return x if self.stream_norms is None else self.stream_norms[name](x)
@@ -424,8 +432,10 @@ class PolicyNet(nn.Module):
     def forward_distribution(self, obs: PreparedBatch[Tensor]) -> tuple[Tensor, Tensor]:
         if obs.guard is not None:
             obs.guard(self)
-        programs = None
-        if not torch.is_grad_enabled() and self._program_cache is not None:
+        programs: Tensor | None = None
+        if torch.is_grad_enabled() and self._epoch_program_leaf is not None:
+            programs = self._epoch_program_leaf
+        elif not torch.is_grad_enabled() and self._program_cache is not None:
             if self._cache_versions != self.parameter_versions():
                 msg = "cached inference policy changed; clear_cache before reuse"
                 raise RuntimeError(msg)
@@ -486,3 +496,21 @@ class PolicyScope:
     def evaluate_observations(self, observations: Sequence[managym.Observation]) -> tuple[Tensor, Tensor]:
         encoded = encode_observations(observations, self.net.obs_spec)
         return self.net.forward_distribution(self.prepare(encoded))
+
+
+@torch.no_grad()
+def evaluate_observation(
+    scope: PolicyScope,
+    obs: managym.Observation,
+    *,
+    obs_spec: ObservationSpec | None = None,
+) -> tuple[tuple[float, ...], float]:
+    count = len(obs.action_space.actions)
+    if count <= 0:
+        return (), 0.0
+    base_spec = scope.net.obs_spec if obs_spec is None else obs_spec
+    active_spec = replace(base_spec, max_actions=count) if count > base_spec.max_actions else base_spec
+    encoded = encode_observations([obs], active_spec)
+    logits, signed_value = scope.net(scope.prepare(encoded))
+    probs = torch.softmax(logits[0, :count], dim=-1).cpu().tolist()
+    return tuple(float(p) for p in probs), float(signed_value[0].item())

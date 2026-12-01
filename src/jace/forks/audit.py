@@ -33,7 +33,7 @@ from jace.forks.batch import (
     terminal_score,
 )
 from jace.forks.collect import ForkStats, concat_observation_batches
-from jace.manabot_seam import on_device
+from jace.policy import ObservationSpec, PolicyNet, PolicyScope, move_to_device
 from jace.rl.losses import categorical_value_loss, fork_pairwise_loss, policy_log_probs
 from jace.storage.gameplay import RunLayout, append_metric
 
@@ -43,9 +43,7 @@ if TYPE_CHECKING:
     from contextlib import ExitStack
     from pathlib import Path
 
-    from jace.collect.agent import DecisionMemoryKind
     from jace.eval.deals import Deal
-    from jace.manabot_seam import ActorCritic, ObservationSpace, PolicyInference
     from jace.rl.loop import PrepareAuxFn
 
 __all__ = (
@@ -77,12 +75,12 @@ class HorizonAuditSummary:
 
 
 def _stage_value_reuse(
-    agent: ActorCritic, *, samples: Sequence[ContinuationValueSample], weight: float, device: torch.device
+    agent: PolicyNet, *, samples: Sequence[ContinuationValueSample], weight: float, device: torch.device
 ) -> Callable[[], torch.Tensor] | None:
     if not samples or weight <= 0.0:
         return None
     batch_obs = concat_observation_batches([item.encoded_obs for item in samples])
-    prepared = on_device(agent.prepare(batch_obs), device)
+    prepared = move_to_device(agent.prepare(batch_obs), device)
     targets = torch.zeros((len(samples), _WDL_CLASSES), dtype=torch.float32, device=device)
     for idx, sample in enumerate(samples):
         targets[idx, sample.outcome_class] = 1.0
@@ -95,7 +93,7 @@ def _stage_value_reuse(
 
 
 def build_batched_fork_aux_loss(
-    agent: ActorCritic,
+    agent: PolicyNet,
     *,
     result: BatchedForkResult,
     config: BatchedForkConfig,
@@ -132,7 +130,7 @@ def build_batched_fork_aux_loss(
     pair_returns = torch.tensor([item.pair_returns for item in decisive], dtype=torch.float32, device=device)
     counts = [item.num_actions for item in decisive]
 
-    prepared = on_device(agent.prepare(batch_obs), device)
+    prepared = move_to_device(agent.prepare(batch_obs), device)
     agent.eval()
     with torch.no_grad():
         old_logits, _ = agent.forward_distribution(prepared)
@@ -177,8 +175,8 @@ def build_batched_fork_aux_loss(
 def _step_and_record_horizons(
     branches: Sequence[ActiveBranch],
     *,
-    scope: PolicyInference,
-    obs_space: ObservationSpace,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
     horizon_set: frozenset[int],
     max_steps: int,
 ) -> dict[tuple[int, int, int, int], float]:
@@ -258,8 +256,8 @@ def _summarize_one_horizon(
 
 
 def audit_horizon_correlation(
-    agent: ActorCritic,
-    obs_space: ObservationSpace,
+    agent: PolicyNet,
+    obs_space: ObservationSpec,
     *,
     deals: Sequence[Deal],
     horizons: Sequence[int] = (8, 16, 24, 32),
@@ -286,7 +284,7 @@ def audit_horizon_correlation(
     ordered_horizons = sorted(set(horizons))
 
     agent.eval()
-    with agent.inference_scope() as scope:
+    with PolicyScope(agent) as scope:
         for deal_idx, deal in enumerate(deals):
             if len(roots) >= max_forks:
                 break
@@ -399,7 +397,6 @@ def open_batched_fork_hook(
     decks_path: Path | None,
     learn_device: str,
     seed: int,
-    decision_memory: DecisionMemoryKind = "none",
     stream_norm: bool = False,
     focus_film: bool = False,
     layout: RunLayout | None = None,
@@ -418,7 +415,6 @@ def open_batched_fork_hook(
         BatchedForkCollectorPool(
             hidden_dim=hidden_dim,
             attention_layers=attention_layers,
-            decision_memory=decision_memory,
             stream_norm=stream_norm,
             focus_film=focus_film,
             num_workers=spec.fork_workers,
@@ -452,7 +448,7 @@ def make_batched_fork_prepare_aux(
     """
     interval = max(1, fork_every)
 
-    def _prepare(agent: ActorCritic, update_idx: int) -> Callable[[], torch.Tensor | None] | None:
+    def _prepare(agent: PolicyNet, update_idx: int) -> Callable[[], torch.Tensor | None] | None:
         if update_idx % interval != 0:
             return None
         t0 = time.perf_counter()

@@ -19,7 +19,7 @@ from managym.enums import ActionEnum, ActionSpaceEnum
 from managym.recording import ScalarCapture
 
 from jace.eval.deals import Deal, PolicyPlayer, wilson_interval
-from jace.manabot_seam import ActorCritic, ObservationSpace
+from jace.policy import ObservationSpec, PolicyNet
 
 __all__ = (
     "ForensicsReport",
@@ -269,8 +269,8 @@ def _ratio(num: float, denom: int) -> float:
 
 
 def run_forensics(
-    agent: ActorCritic,
-    obs_space: ObservationSpace,
+    agent: PolicyNet,
+    obs_space: ObservationSpec,
     *,
     deals: Sequence[Deal],
     seed: int = 0,

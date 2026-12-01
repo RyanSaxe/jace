@@ -14,7 +14,7 @@ import managym
 from managym.enums import ActionEnum, ActionSpaceEnum
 
 from jace.eval.deals import Deal, PolicyPlayer
-from jace.manabot_seam import ActorCritic, ObservationSpace
+from jace.policy import ObservationSpec, PolicyNet
 
 __all__ = (
     "DecisionShift",
@@ -185,21 +185,21 @@ def _compare_distributions(
 
 
 def diff_checkpoints(
-    before: ActorCritic,
-    after: ActorCritic,
+    before: PolicyNet,
+    after: PolicyNet,
     *,
-    obs_space: ObservationSpace,
+    obs_space: ObservationSpec,
     probes: Sequence[ProbeState],
     top_k: int = 10,
 ) -> DiffSummary:
-    """Compare two `ActorCritic` checkpoints on the exact same bank of probe states.
+    """Compare two `PolicyNet` checkpoints on the exact same bank of probe states.
 
     Replays each probe deterministically once, evaluates both policies under cached
     inference scopes, and returns aggregate policy/value shift statistics plus the
     `top_k` largest total-variation shifts.
     """
     shifts: list[DecisionShift] = []
-    use_memory = obs_space.config.max_decision_records > 0
+    use_memory = obs_space.max_decision_records > 0
     with (
         PolicyPlayer(before, obs_space, deterministic=True) as player_before,
         PolicyPlayer(after, obs_space, deterministic=True) as player_after,

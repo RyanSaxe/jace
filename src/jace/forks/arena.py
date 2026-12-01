@@ -44,13 +44,12 @@ from jace.forks.search import (
     extract_public_belief_inputs,
     run_local_search,
 )
-from jace.manabot_seam import load_checkpoint
+from jace.policy import ObservationSpec, PolicyNet, PolicyScope, load_policy
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from jace.eval.deals import Deal
-    from jace.manabot_seam import ActorCritic, ObservationSpace
 
 __all__ = (
     "SearchPlayer",
@@ -83,8 +82,8 @@ class _Timer:
 class SearchPlayer:
     def __init__(
         self,
-        agent: ActorCritic,
-        obs_space: ObservationSpace,
+        agent: PolicyNet,
+        obs_space: ObservationSpec,
         *,
         prior: FormatPrior,
         config: SearchConfig,
@@ -93,14 +92,15 @@ class SearchPlayer:
     ) -> None:
         self._agent, self._obs_space, self._prior = agent, obs_space, prior
         self._config, self._belief_net, self._backend = config, belief_net, BayesianDeckPoolPrior()
-        self._seed, self._step, self._scope = seed, 0, None
+        self._seed, self._step = seed, 0
+        self._scope: PolicyScope | None = None
         self._history = BeliefHistoryBuffer(len(prior.card_names))
         self._last_turn = -1
         self._last_env_id = -1
 
     def __enter__(self) -> Self:
         self._agent.eval()
-        self._scope = self._agent.inference_scope()
+        self._scope = PolicyScope(self._agent)
         self._scope.__enter__()
         return self
 
@@ -111,7 +111,7 @@ class SearchPlayer:
 
     @property
     def needs_decision_memory(self) -> bool:
-        return self._obs_space.config.max_decision_records > 0
+        return self._obs_space.max_decision_records > 0
 
     def choose(self, env: managym.Env, obs: managym.Observation) -> tuple[int, SearchResult]:
         if self._scope is None:
@@ -231,13 +231,12 @@ def _enter_arena_player(
 ) -> _RuntimePlayer:
     if not isinstance(spec, SearchPlayerSpec):
         return stack.enter_context(open_player(spec, seed=seed, deterministic=deterministic))
-    policy = load_checkpoint(str(spec.checkpoint))[0].eval()
+    policy, obs_spec = load_policy(spec.checkpoint, bucketed_shapes=True)
+    policy.eval()
     if spec.device != "cpu":
         policy = policy.to(spec.device)
     net = load_belief_net(spec.belief_net_path) if spec.belief_net_path is not None else None
-    player = SearchPlayer(
-        policy, policy.observation_space, prior=spec.prior, config=spec.search, belief_net=net, seed=seed
-    )
+    player = SearchPlayer(policy, obs_spec, prior=spec.prior, config=spec.search, belief_net=net, seed=seed)
     return stack.enter_context(player)
 
 
@@ -281,7 +280,6 @@ def _search_worker(
     args: tuple[ArenaPlayerSpec, ArenaPlayerSpec, list[tuple[int, Deal]], int, bool, int],
 ) -> list[PairedDealResult]:
     spec_a, spec_b, indexed, seed, det, max_actions = args
-    logging.getLogger("manabot").setLevel(logging.WARNING)
     torch.set_num_threads(1)
     with contextlib.ExitStack() as stack:
         pa = _enter_arena_player(stack, spec_a, seed=seed, deterministic=det)

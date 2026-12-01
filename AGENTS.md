@@ -33,13 +33,12 @@ storage, and runnable CLIs. Imports flow downward only and are enforced by
 | `src/jace/forks/` | Counterfactual fork collection, batched playouts, closed-decklist local search, search Arena sweeps, and horizon audits (`collect`, `batch`, `search`, `arena`, `audit`) | Yes |
 | `src/jace/belief/` | Pure-tensor closed-decklist opponent belief models (`FormatPrior`, `BayesianDeckPoolPrior`, `SetTransformerPrior`, `BeliefNet`, `project_belief_overrides`) and Turn-0 `MatchupPredictor` `V_0` (`types`, `prior`, `history`, `model`, `project`, `v0`, `aux_head`) | No |
 | `src/jace/eval/` | Unified player registry, mirrored paired deals, parallel adaptive judging, Bradley-Terry Arena ledger, local report, tactical puzzles, forensics, and probe diffs (`players`, `deals`, `parallel`, `arena`, `report`, `puzzles`, `forensics`, `diffs`) | Yes |
-| `src/jace/collect/` | Closed-decklist `ActorCritic` factory, deck/curriculum loading, and in-process / multi-process collectors (`agent`, `decks`, `local`, `pool`) | Yes |
+| `src/jace/collect/` | Closed-decklist `PolicyNet` factory, deck/curriculum loading, and in-process / multi-process collectors (`agent`, `decks`, `local`, `pool`) | Yes |
 | `src/jace/policy/` | Jace-native v11 gameplay `PolicyNet`, `PolicyScope`, CSR `ObservationBatch` preparation, catalog/rewriter binding, and `.safetensors` checkpoints (`spec`, `catalog`, `prepare`, `encoders`, `model`, `checkpoint`) | Yes (`managym` only) |
-| `src/jace/rl/` | Pure-tensor RL math (`credit`, `losses`, `select`, `schedules`, `ema`, `pool`, `prefetch`, `diagnostics`) and collection bridge (`loop`) | Only `loop.py` |
+| `src/jace/rl/` | Pure-tensor RL math (`credit`, `losses`, `select`, `schedules`, `ema`, `pool`, `prefetch`, `diagnostics`) and `managym.VectorEnv` rollout/training bridge (`rollout`, `loop`) | Only `loop.py`, `rollout.py` |
 | `src/jace/storage/` | Gameplay run folders (`gameplay.py`) and file-locked run records (`pretrain.py`, leaf) | Only `gameplay.py` |
 | `src/jace/cards/` | `CardPool`, `CardRecord`, `CardId`, `Pool`, `Deck`, `Rarity`, `CardVectors`, `CardTable`, and packed-GRU `PackedProgramEncoder` (leaf) | No |
 | `src/jace/data/` | 17Lands and MTGJSON loaders, deterministic splits, program tokens, and engine `catalog.py` seam (leaf) | Only `catalog.py` |
-| `src/jace/manabot_seam.py` | Sole authorized isolation boundary to upstream `manabot` (retirement seam, leaf) | Yes (`manabot` only) |
 | `src/jace/modules.py` | Shared transformer builder, packed `encode_real`, and device selection (leaf) | No |
 | `scripts/` | Standalone operational scripts with PEP 723 metadata (such as `colab_run.py`) | No |
 

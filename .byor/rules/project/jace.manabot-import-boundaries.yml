@@ -1,11 +1,9 @@
 id: jace.manabot-import-boundaries
 language: Python
 severity: error
-message: Only src/jace/manabot_seam.py may import manabot directly.
+message: Upstream manabot is retired; do not import manabot anywhere in src/jace/.
 files:
   - src/jace/**/*.py
-ignores:
-  - src/jace/manabot_seam.py
 rule:
   any:
     - kind: import_from_statement
@@ -24,14 +22,14 @@ rule:
 metadata:
   byor:
     rationale: >
-      Isolating every upstream manabot import inside src/jace/manabot_seam.py
-      keeps jace's dependency surface explicit, prevents accidental upstream
-      sprawl into managym-only modules (such as jace.heuristic, pure eval,
-      belief, and Studio replay), and gives a single retirement seam.
+      Jace owns its v11 PolicyNet (jace.policy) and VectorEnv rollout collector
+      (jace.rl.rollout) directly on managym with zero upstream manabot
+      dependency. Forbidding manabot imports across src/jace/ prevents
+      re-introducing the removed dependency.
     agent_prompt: >
-      Do not import manabot directly here. For pure engine features, import
-      managym directly instead. For existing upstream RL/checkpoint plumbing,
-      import from jace.manabot_seam.
+      Do not import manabot anywhere in src/jace/. Import managym directly for
+      engine APIs, jace.policy for PolicyNet/checkpoints, and jace.rl.rollout
+      for complete-game rollout collection.
     tags:
       - python
       - jace

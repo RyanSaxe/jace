@@ -681,12 +681,12 @@ what jace does instead.
   the board encoding, scripted opponents, rating math and a PPO rule adapted
   from Ataraxos.
 
-  In jace, games run on `managym` (0.2.7+), while all RL algorithms live in
-  `jace.rl` and `jace.policy` owns a Jace-native v11 `PolicyNet` directly on
-  `managym` and `jace.cards.packed_gru` with exact `.safetensors` parity for
-  existing checkpoints. Remaining upstream `manabot` imports stay isolated
-  inside the sole retirement seam `jace.manabot_seam` while rollout collection
-  migrates onto `managym.VectorEnv`. Evaluation scores checkpoints against
+  In jace, games run directly on `managym` (0.2.7+) with zero runtime dependency
+  on `manabot`. `jace.policy` owns Jace's v11 `PolicyNet` directly on `managym`
+  and `jace.cards.packed_gru` (preserving exact `.safetensors` weight parity for
+  existing checkpoints), `jace.rl.rollout` runs complete-game self-play and
+  snapshot collection directly on `managym.recording.RecordedVectorEnv`, and all
+  RL algorithms live in `jace.rl`. Evaluation scores checkpoints against
   `managym`'s `Heuristic` and random players, and `jace.cards` reads each card's
   engine program through `jace.data.catalog`.
 

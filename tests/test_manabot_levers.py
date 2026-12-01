@@ -1,35 +1,26 @@
-"""Behavioral tests for manabot training levers: filter_scope, EMA, GRU memory, and tau schedule.
+"""Behavioral tests for Jace training levers: filter_scope, EMA, batch IPC, and tau schedule.
 
 Verifies `filter_scope="actor_critic"` row restriction and empty-filter fallback during
 real `update_step` calls alongside `DampedSchedule(tau_scale=0.10)` endpoint decay.
-Also tests `EmaWeights` exponential smoothing, backwards-compatible atomic resume
-round-trips that keep live and shadow weights distinct, and `decision_memory="gru"`
-forward/backward updates with compact `MemoryArchive` IPC batch merging and live eval.
+Also tests `EmaWeights` exponential smoothing, atomic resume round-trips that keep live
+and shadow weights distinct, multi-batch `RolloutBatch` pickle IPC and merging, and
+`stream_norm` / `focus_film` / `live_tokens` / `precision` flags.
 """
 
 from __future__ import annotations
 
 import copy
 import itertools
+import pickle
 from typing import TYPE_CHECKING
 
 import managym
 import numpy as np
 import pytest
 import torch
-from manabot.backends.torch.collection import CollectionSession
-from manabot.env.match import Match, Reward
-from manabot.infra.config import RewardConfig
-from manabot.training.decks import UniformDecks
-from manabot.training.rollout.collection import RolloutBatch, close_collector, collect, open_collector
 from torch import nn
 
-from jace.collect.agent import (
-    DECISION_MEMORY_CAPACITIES,
-    build_agent,
-    pack_batch_for_ipc,
-    unpack_batch_from_ipc,
-)
+from jace.collect.agent import build_agent
 from jace.eval import PolicyPlayer, build_deals, heuristic_player, play_match
 from jace.rl import (
     DampedSchedule,
@@ -44,6 +35,7 @@ from jace.rl import (
     training_row_indexes,
     update_step,
 )
+from jace.rl.rollout import DeckSource, RolloutBatch, RolloutCollector, RolloutCollectorConfig
 from jace.storage.gameplay import create_run, load_resume_state, save_policy_checkpoint, save_resume_state
 from jace.train.full_data import _parse_args, resolve_live_tokens, resolve_precision
 
@@ -51,12 +43,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-_collect_rollout: Callable[..., RolloutBatch] = collect
 
-
-def _tiny_deck_source() -> UniformDecks:
+def _tiny_deck_source() -> DeckSource:
     deck = managym.Deck({"Mountain": 24, "Llanowar Elves": 16})
-    return UniformDecks(decks=(deck, deck), decklists="closed", sampling="uniform-independent-v1")
+    return DeckSource(decks=(deck, deck), decklists="closed", sampling="uniform-independent-v1")
 
 
 def test_damped_schedule_tau_scale_0_10_endpoints_and_monotonic_decay() -> None:
@@ -86,22 +76,9 @@ def test_filter_scope_actor_critic_restricts_minibatches_and_falls_back_when_emp
 
     agent, obs_space = build_agent(hidden_dim=32, attention_layers=1)
     source = _tiny_deck_source()
-    collector = open_collector(
-        obs_space,
-        Match(source.match_config()),
-        Reward(RewardConfig()),
-        num_envs=2,
-        seed=5,
-        opponent_mode="self",
-        numerics=CollectionSession(device="cpu", seed=5),
-        learning_seats="both",
-        batch_closure="complete-games",
-        deck_source=source,
-    )
-    try:
-        batch = _collect_rollout(collector, agent.eval(), 6)
-    finally:
-        close_collector(collector)
+    cfg = RolloutCollectorConfig(num_envs=2, seed=5, collect_device="cpu")
+    with RolloutCollector(obs_space, cfg, deck_source=source) as collector:
+        batch = collector.collect(agent.eval(), steps_per_env=6)
 
     base_loss = damped_policy_loss()
     seen_actor: list[int] = []
@@ -245,7 +222,6 @@ def test_ema_weights_warmup_sheds_init_approaches_decay_and_roundtrips_state() -
 
 
 def test_ema_resume_roundtrip_preserves_live_and_shadow_weights(tmp_path: Path) -> None:
-    # Full ActorCritic resume round-trip keeps live weights and EMA weights distinct.
     agent, obs_space = build_agent(hidden_dim=16, attention_layers=1)
     optimizer = torch.optim.Adam(agent.parameters(), lr=1e-3)
     pool = SnapshotPool(max_size=4, matching="even_odds")
@@ -279,7 +255,6 @@ def test_ema_resume_roundtrip_preserves_live_and_shadow_weights(tmp_path: Path) 
     for key, ema_val in eval_agent.state_dict().items():
         assert torch.allclose(fresh_eval.state_dict()[key], ema_val)
 
-    # Backwards compatibility: loading a resume file saved without ema_state syncs EMA to agent.
     legacy_layout = create_run(runs_dir=tmp_path, experiment="exp", run_id="legacy", config={"ema": None})
     save_policy_checkpoint(agent, obs_space=obs_space, layout=legacy_layout, iteration=5)
     save_resume_state(legacy_layout, iteration=5, optimizer=optimizer, snapshot_pool=pool)
@@ -299,37 +274,18 @@ def test_ema_resume_roundtrip_preserves_live_and_shadow_weights(tmp_path: Path) 
         assert torch.allclose(synced_eval.state_dict()[key], val)
 
 
-def test_decision_memory_gru_ipc_merge_update_step_and_eval() -> None:
-    agent, obs_space = build_agent(hidden_dim=32, attention_layers=1, decision_memory="gru")
-    assert agent.decision_memory is not None
-    assert obs_space.config.max_decision_records == DECISION_MEMORY_CAPACITIES[0]
-
+def test_rollout_batch_ipc_pickle_merge_update_step_and_eval() -> None:
+    agent, obs_space = build_agent(hidden_dim=32, attention_layers=1)
     source = _tiny_deck_source()
     batches: list[RolloutBatch] = []
     for seed in (1, 2):
-        collector = open_collector(
-            obs_space,
-            Match(source.match_config()),
-            Reward(RewardConfig()),
-            num_envs=2,
-            seed=seed,
-            opponent_mode="self",
-            numerics=CollectionSession(device="cpu", seed=seed),
-            learning_seats="both",
-            batch_closure="complete-games",
-            deck_source=source,
-        )
-        try:
-            raw = _collect_rollout(collector, agent.eval(), 4)
-        finally:
-            close_collector(collector)
-        packed, archive = pack_batch_for_ipc(raw)
-        assert archive is not None
-        batches.append(unpack_batch_from_ipc(packed, archive))
+        cfg = RolloutCollectorConfig(num_envs=2, seed=seed, collect_device="cpu")
+        with RolloutCollector(obs_space, cfg, deck_source=source) as collector:
+            raw = collector.collect(agent.eval(), steps_per_env=4)
+        batches.append(pickle.loads(pickle.dumps(raw)))  # noqa: S301 -- verifies multiprocessing IPC pickle round-trip
 
     merged = RolloutBatch.concatenate(batches)
-    assert merged.recorded.memory_capacities == DECISION_MEMORY_CAPACITIES
-    assert len(merged.recorded.memory) == sum(len(b.recorded.memory) for b in batches)
+    assert merged.observations.batch_size == int(merged.actions.size)
 
     optimizer = torch.optim.Adam(agent.parameters(), lr=1e-3)
     stats = update_step(
@@ -350,12 +306,11 @@ def test_decision_memory_gru_ipc_merge_update_step_and_eval() -> None:
 
     deals = build_deals([("a", managym.Deck({"Mountain": 24, "Llanowar Elves": 16}))], count=1, seed=3)
     with PolicyPlayer(agent.eval(), obs_space, seed=3, deterministic=True) as player:
-        assert player.needs_decision_memory
         score = play_match(player, heuristic_player(), deals=deals, max_actions=200)
     assert score.games == 2
 
 
-def test_train_full_data_cli_parses_manabot_lever_flags(tmp_path: Path) -> None:
+def test_train_full_data_cli_parses_rl_lever_flags(tmp_path: Path) -> None:
     cfg = _parse_args(
         [
             "--runs-dir",
@@ -374,8 +329,6 @@ def test_train_full_data_cli_parses_manabot_lever_flags(tmp_path: Path) -> None:
             "0.10",
             "--ema",
             "0.999",
-            "--decision-memory",
-            "gru",
         ]
     )
     assert cfg.select_kind == "top25"
@@ -383,10 +336,9 @@ def test_train_full_data_cli_parses_manabot_lever_flags(tmp_path: Path) -> None:
     assert cfg.schedule_kind == "damped"
     assert cfg.magnet_kl == pytest.approx(0.10)
     assert cfg.ema == pytest.approx(0.999)
-    assert cfg.decision_memory == "gru"
 
 
-def test_manabot_026_speedup_flags_and_live_tokens_stream_norm_update(tmp_path: Path) -> None:
+def test_speedup_flags_and_live_tokens_stream_norm_update(tmp_path: Path) -> None:
     assert resolve_precision("auto", device="cuda") == "bf16"
     assert resolve_precision("auto", device="cuda:0") == "bf16"
     assert resolve_precision("auto", device="mps") == "float32"
@@ -423,26 +375,13 @@ def test_manabot_026_speedup_flags_and_live_tokens_stream_norm_update(tmp_path: 
         focus_film=True,
         live_tokens=True,
     )
-    assert agent.config.stream_norm is True
-    assert agent.config.focus_film is True
+    assert agent.policy_spec.stream_norm is True
+    assert agent.policy_spec.focus_film is True
 
     source = _tiny_deck_source()
-    collector = open_collector(
-        obs_space,
-        Match(source.match_config()),
-        Reward(RewardConfig()),
-        num_envs=2,
-        seed=9,
-        opponent_mode="self",
-        numerics=CollectionSession(device="cpu", seed=9),
-        learning_seats="both",
-        batch_closure="complete-games",
-        deck_source=source,
-    )
-    try:
-        batch = _collect_rollout(collector, agent.eval(), 4)
-    finally:
-        close_collector(collector)
+    col_cfg = RolloutCollectorConfig(num_envs=2, seed=9, collect_device="cpu")
+    with RolloutCollector(obs_space, col_cfg, deck_source=source) as collector:
+        batch = collector.collect(agent.eval(), steps_per_env=4)
 
     stats = update_step(
         agent,
@@ -451,7 +390,7 @@ def test_manabot_026_speedup_flags_and_live_tokens_stream_norm_update(tmp_path: 
         credit=gae_wdl(gamma=1.0, lam_policy=0.5, lam_value=0.8),
         select=top_fraction(0.5, minimum=0.0),
         loss=damped_policy_loss(),
-        config=UpdateConfig(epochs=1, minibatch_size=64, device="cpu", precision="float32"),
+        config=UpdateConfig(epochs=1, minibatch_size=64, device="cpu"),
         rng=np.random.default_rng(13),
     )
     assert stats.rows > 0

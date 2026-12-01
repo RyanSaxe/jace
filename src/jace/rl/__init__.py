@@ -1,10 +1,10 @@
 """Self-play reinforcement learning algorithms and training loop for Jace v2.
 
 Separates pure tensor RL math (`credit`, `select`, `losses`, `schedules`, `pool`, `ema`,
-`prefetch`, `diagnostics`) from the `manabot` collection bridge (`loop`) so credit
-assignment, row filtering, schedules, snapshot pools, and policy/value losses can be
-composed, swapped, and unit-tested without starting native Magic games. Upstream
-`manabot` learner updates and recipes remain banned by AST rules.
+`prefetch`, `diagnostics`) from the `managym.VectorEnv` rollout and training bridges
+(`rollout`, `loop`) so credit assignment, row filtering, schedules, snapshot pools, and
+policy/value losses can be composed, swapped, and unit-tested without starting native
+Magic games.
 """
 
 from jace.rl.credit import CreditFn, CreditTargets, Trajectory, gae_wdl, monte_carlo, standardize_advantages

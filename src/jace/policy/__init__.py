@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 from jace.policy.checkpoint import load_policy, save_policy
-from jace.policy.model import ObjectAttentionBlock, PolicyNet, PolicyScope
-from jace.policy.prepare import PreparedBatch, encode_observations, move_to_device, prepare_batch
+from jace.policy.model import ObjectAttentionBlock, PolicyNet, PolicyScope, evaluate_observation
+from jace.policy.prepare import (
+    PreparedBatch,
+    encode_observations,
+    move_to_device,
+    observation_row_sizes,
+    prepare_batch,
+    reference_distribution,
+)
 from jace.policy.spec import ObservationSpec, PolicySpec
 
 __all__ = (
@@ -15,8 +22,11 @@ __all__ = (
     "PolicySpec",
     "PreparedBatch",
     "encode_observations",
+    "evaluate_observation",
     "load_policy",
     "move_to_device",
+    "observation_row_sizes",
     "prepare_batch",
+    "reference_distribution",
     "save_policy",
 )

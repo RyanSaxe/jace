@@ -49,13 +49,15 @@ decks.
   `jace.cards.packed_gru` (scoring legal moves through a FiLM-conditioned action
   head and estimating outcomes with a 3-class Win/Draw/Loss critic, with exact
   `.safetensors` weight parity for existing checkpoints). `jace.collect.agent`
-  still wires the training/collector factory through `jace.manabot_seam` while
-  collection migrates onto `managym.VectorEnv`.
-- **Parallel collection (`jace.collect`).** Persistent CPU worker processes
-  (`MultiProcessCollector`) or local collectors (`LocalShardedCollector`) play
-  complete games under a frozen behavior snapshot, isolate per-game engine
-  errors, and pack trajectories (including compact decision-memory archives)
-  back to the learner.
+  builds `PolicyNet` and `ObservationSpec` instances across training loops,
+  multi-process workers, and counterfactual forks.
+- **Parallel collection (`jace.rl.rollout`, `jace.collect`).**
+  `RolloutCollector` runs directly on `managym.recording.RecordedVectorEnv`
+  (`threads=1, 2, or 4`), with persistent CPU worker processes
+  (`MultiProcessCollector`) or local collectors (`LocalShardedCollector`)
+  playing complete games under a frozen behavior snapshot, isolating per-game
+  engine errors, and packing native `ObservationBatch` trajectories back to the
+  learner.
 - **Pure-tensor learner (`jace.rl`).** `jace.rl.loop` feeds collected
   trajectories into pure PyTorch/NumPy RL routines: undiscounted WDL GAE
   (`gae_wdl`), top-fraction advantage filtering (`top_fraction`), and the
@@ -136,7 +138,7 @@ rates feed back into drafting and deck building. See
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/modules-dark.svg">
-  <img alt="Package layers of jace and the managym/manabot import seam." src="../assets/modules-light.svg">
+  <img alt="Package layers of jace and the managym import seam." src="../assets/modules-light.svg">
 </picture>
 
 jace organizes its packages into a strict downward DAG (and right-to-left within
@@ -144,20 +146,19 @@ a row). Four seams do most of the structural work:
 
 - **Pure-tensor RL and belief math stay engine-free (`jace.rl`,
   `jace.belief`).** Every module in `jace.belief`, and every module in `jace.rl`
-  except `loop.py`, uses only PyTorch and NumPy with zero `managym`, `manabot`,
-  or `jace.collect` imports. Separating math from the simulator keeps credit
-  assignment, losses, belief inference, and override projection fast to test on
-  synthetic tensors and reusable across formats.
-- **Separate `managym` and `manabot` import boundaries.** Only
-  `src/jace/manabot_seam.py` imports upstream `manabot`, and upstream training
-  loops or learner recipes are never imported. Direct `managym` imports stay
-  inside designated engine-facing layers (`data.catalog`, `policy`, `rl.loop`,
-  `collect`, `eval`, `forks`, `storage.gameplay`, `studio`, `train`), keeping
-  pure math and non-RL code decoupled from upstream `manabot`.
+  except `loop.py` and `rollout.py`, uses only PyTorch and NumPy with zero
+  `managym` or `jace.collect` imports. Separating math from the simulator keeps
+  credit assignment, losses, belief inference, and override projection fast to
+  test on synthetic tensors and reusable across formats.
+- **Zero `manabot` dependency; explicit `managym` boundary.** Jace has no
+  runtime dependency on upstream `manabot`, enforced by BYOR import rules across
+  all of `src/jace/`. Direct `managym` imports stay inside designated
+  engine-facing layers (`data.catalog`, `policy`, `rl.rollout`, `rl.loop`,
+  `collect`, `eval`, `forks`, `storage.gameplay`, `studio`, `train`).
 - **Leaf packages never depend on higher orchestration.** Leaf packages
-  (`modules`, `cards`, `data`, `storage.pretrain`) cannot import higher layers
-  or `manabot_seam`; `jace.collect` cannot import `eval`, `forks`, or `train`;
-  and nothing outside `jace.train` may import `jace.train`.
+  (`modules`, `cards`, `data`, `storage.pretrain`) cannot import higher layers;
+  `jace.collect` cannot import `eval`, `forks`, or `train`; and nothing outside
+  `jace.train` may import `jace.train`.
 - **State machines and storage have single owners.** Each stateful component
   (run locking, historical snapshot ring, and spawned worker pool) is owned by
   one module, and disk artifacts are written atomically with hash verification
