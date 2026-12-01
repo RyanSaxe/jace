@@ -12,9 +12,10 @@ from jace.policy.prepare import (
     prepare_batch,
     reference_distribution,
 )
-from jace.policy.spec import ObservationSpec, PolicySpec
+from jace.policy.spec import BackboneKind, ObservationSpec, PolicySpec
 
 __all__ = (
+    "BackboneKind",
     "ObjectAttentionBlock",
     "ObservationSpec",
     "PolicyNet",

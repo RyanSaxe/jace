@@ -36,7 +36,7 @@ from jace.train.belief_stream import BeliefStreamSpec, add_belief_stream_cli_arg
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from jace.policy import PolicyNet
+    from jace.policy import BackboneKind, PolicyNet
 
 __all__ = (
     "FullDataConfig",
@@ -85,6 +85,7 @@ class FullDataConfig:
     max_grad_norm: float = 0.267
     hidden_dim: int = 160
     attention_layers: int = 2
+    backbone: BackboneKind = "legacy"
     stream_norm: bool = False
     focus_film: bool = False
     live_tokens: bool | None = None
@@ -98,6 +99,9 @@ class FullDataConfig:
     collection_kl: float = 0.1
     magnet_kl: float = 0.01
     value_coef: float = 1.0
+    z_loss_coef: float = 0.0
+    critic_epochs: int = 0
+    ppg_kl_coef: float = 1.0
     schedule_kind: str = "decay"
     schedule_decay: float = 9.0
     ema: float | None = None
@@ -209,6 +213,7 @@ def _verify_checkpoint_roundtrip(session: TrainingSession, *, cfg: FullDataConfi
         attention_layers=cfg.attention_layers,
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
+        backbone=cfg.backbone,
         bucketed_shapes=True,
         live_tokens=use_live_tokens,
     )

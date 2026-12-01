@@ -33,7 +33,7 @@ from jace.forks.batch import (
     terminal_score,
 )
 from jace.forks.collect import ForkStats, concat_observation_batches
-from jace.policy import ObservationSpec, PolicyNet, PolicyScope, move_to_device
+from jace.policy import BackboneKind, ObservationSpec, PolicyNet, PolicyScope, move_to_device
 from jace.rl.losses import categorical_value_loss, fork_pairwise_loss, policy_log_probs
 from jace.storage.gameplay import RunLayout, append_metric
 
@@ -399,6 +399,7 @@ def open_batched_fork_hook(
     seed: int,
     stream_norm: bool = False,
     focus_film: bool = False,
+    backbone: BackboneKind = "legacy",
     layout: RunLayout | None = None,
 ) -> PrepareAuxFn | None:
     if spec.forks_per_update <= 0:
@@ -417,6 +418,7 @@ def open_batched_fork_hook(
             attention_layers=attention_layers,
             stream_norm=stream_norm,
             focus_film=focus_film,
+            backbone=backbone,
             num_workers=spec.fork_workers,
             human_decks_path=decks_path,
         )

@@ -56,6 +56,33 @@ class _MeanPool(nn.Module):
         return x.mean(dim=self.dim)
 
 
+class _SwiGLU(nn.Module):
+    def __init__(self, embed_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = layer_init(nn.Linear(embed_dim, hidden_dim, bias=False))
+        self.w_up = layer_init(nn.Linear(embed_dim, hidden_dim, bias=False))
+        self.w_down = layer_init(nn.Linear(hidden_dim, embed_dim, bias=False))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return self.w_down(nn.functional.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class _AttentionPool(nn.Module):
+    def __init__(self, embed_dim: int, num_heads: int) -> None:
+        super().__init__()
+        self.query = nn.Parameter(torch.randn(1, 1, embed_dim) / embed_dim**0.5)
+        self.norm = nn.RMSNorm(embed_dim)
+        self.mha = nn.MultiheadAttention(embed_dim, num_heads=num_heads, batch_first=True)
+
+    @override
+    def forward(self, encoded: Tensor, *, validity: Tensor) -> Tensor:
+        kv = self.norm(encoded)
+        query = self.query.expand(encoded.shape[0], -1, -1).to(dtype=kv.dtype)
+        pooled, _ = self.mha(query, kv, kv, key_padding_mask=(validity == 0), need_weights=False)
+        return pooled.squeeze(1)
+
+
 class ObjectAttentionBlock(nn.Module):
     def __init__(
         self,
@@ -65,20 +92,25 @@ class ObjectAttentionBlock(nn.Module):
         ownership: bool = True,
         feedforward_dim: int,
         pre_norm: bool = False,
+        modern: bool = False,
     ) -> None:
         super().__init__()
-        self.pre_norm = pre_norm
+        self.pre_norm = True if modern else pre_norm
         self.perspective: nn.Parameter | None = (
             nn.Parameter(torch.randn(embed_dim) / embed_dim**0.5) if ownership else None
         )
         self.mha = nn.MultiheadAttention(embed_dim, num_heads=num_heads, batch_first=True)
-        self.norm1 = nn.LayerNorm(embed_dim)
-        self.mlp = nn.Sequential(
-            layer_init(nn.Linear(embed_dim, feedforward_dim)),
-            nn.ReLU(),
-            layer_init(nn.Linear(feedforward_dim, embed_dim)),
+        self.norm1: nn.LayerNorm | nn.RMSNorm = nn.RMSNorm(embed_dim) if modern else nn.LayerNorm(embed_dim)
+        self.mlp: nn.Module = (
+            _SwiGLU(embed_dim, feedforward_dim)
+            if modern
+            else nn.Sequential(
+                layer_init(nn.Linear(embed_dim, feedforward_dim)),
+                nn.ReLU(),
+                layer_init(nn.Linear(feedforward_dim, embed_dim)),
+            )
         )
-        self.norm2 = nn.LayerNorm(embed_dim)
+        self.norm2: nn.LayerNorm | nn.RMSNorm = nn.RMSNorm(embed_dim) if modern else nn.LayerNorm(embed_dim)
 
     def _after_attention(self, residual: Tensor) -> Tensor:
         if self.pre_norm:
@@ -144,6 +176,44 @@ def _tensor_version(tensor: Tensor) -> int:
     return int(getattr(tensor, "_version", 0))
 
 
+def _build_value_modules(d: int, *, num_heads: int, modern: bool) -> tuple[_AttentionPool | None, nn.Sequential]:
+    if modern:
+        return (
+            _AttentionPool(d, num_heads),
+            nn.Sequential(
+                layer_init(nn.Linear(d, d)),
+                nn.SiLU(),
+                layer_init(nn.Linear(d, 3)),
+            ),
+        )
+    return (
+        None,
+        nn.Sequential(
+            layer_init(nn.Linear(d, d)),
+            nn.ReLU(),
+            _MeanPool(dim=1),
+            layer_init(nn.Linear(d, d)),
+            nn.ReLU(),
+            layer_init(nn.Linear(d, 3)),
+        ),
+    )
+
+
+def _build_stream_and_final_norms(
+    d: int, *, stream_norm: bool, modern: bool
+) -> tuple[nn.ModuleDict | None, nn.LayerNorm | nn.RMSNorm | None]:
+    stream_norms = (
+        nn.ModuleDict(
+            {name: nn.LayerNorm(d) for name in ("player", "card", "permanent", "definition", "context", "stack")}
+        )
+        if stream_norm
+        else None
+    )
+    if modern:
+        return stream_norms, nn.RMSNorm(d)
+    return stream_norms, nn.LayerNorm(d) if stream_norm else None
+
+
 class PolicyNet(nn.Module):
     def __init__(
         self,
@@ -172,6 +242,7 @@ class PolicyNet(nn.Module):
         eff_tok_rows = default_tok_rows if token_rows is None else token_rows
         d = policy_spec.hidden_dim
         ff = policy_spec.effective_feedforward_dim
+        modern = policy_spec.backbone == "modern"
         player_w, card_w, perm_w, act_w, rel_w, eff_w, fact_w, stack_w, n_links = _init_dims(obs_spec, self.layout)
 
         sc_prefix = "semantic_cards."
@@ -186,17 +257,17 @@ class PolicyNet(nn.Module):
         self.perm_embedding = ProjectionMLP(perm_w, d)
         self.action_embedding = ProjectionMLP(act_w, d)
         self.attention = ObjectAttentionBlock(
-            d, policy_spec.num_attention_heads, ownership=True, feedforward_dim=ff, pre_norm=policy_spec.stream_norm
+            d,
+            policy_spec.num_attention_heads,
+            ownership=True,
+            feedforward_dim=ff,
+            pre_norm=policy_spec.stream_norm,
+            modern=modern,
         )
         self.action_layer = ProjectionMLP((obs_spec.max_focus_objects + 1) * d, d)
         self.policy_head = nn.Sequential(layer_init(nn.Linear(d, d)), nn.ReLU(), layer_init(nn.Linear(d, 1), gain=0.01))
-        self.value_head = nn.Sequential(
-            layer_init(nn.Linear(d, d)),
-            nn.ReLU(),
-            _MeanPool(dim=1),
-            layer_init(nn.Linear(d, d)),
-            nn.ReLU(),
-            layer_init(nn.Linear(d, 3)),
+        self.value_pool, self.value_head = _build_value_modules(
+            d, num_heads=policy_spec.num_attention_heads, modern=modern
         )
         self._is_agent_template: Tensor
         self.register_buffer("_is_agent_template", torch.from_numpy(raw_buffers["_is_agent_template"]))
@@ -207,6 +278,7 @@ class PolicyNet(nn.Module):
                 ownership=False,
                 feedforward_dim=ff,
                 pre_norm=policy_spec.stream_norm,
+                modern=modern,
             )
             for _ in range(policy_spec.attention_layers - 1)
         )
@@ -224,13 +296,9 @@ class PolicyNet(nn.Module):
         )
         self.stack_embedding = ProjectionMLP(stack_w, d)
         self.stack_source = _zero_linear(d, d)
-        self.stream_norms: nn.ModuleDict | None = None
-        self.final_norm: nn.LayerNorm | None = None
-        if policy_spec.stream_norm:
-            self.final_norm = nn.LayerNorm(d)
-            self.stream_norms = nn.ModuleDict(
-                {name: nn.LayerNorm(d) for name in ("player", "card", "permanent", "definition", "context", "stack")}
-            )
+        self.stream_norms, self.final_norm = _build_stream_and_final_norms(
+            d, stream_norm=policy_spec.stream_norm, modern=modern
+        )
         self.focus_film: nn.Linear | None = (
             layer_init(nn.Linear(obs_spec.max_focus_objects * d, d, bias=False)) if policy_spec.focus_film else None
         )
@@ -424,6 +492,8 @@ class PolicyNet(nn.Module):
         return logits.index_put((obs.legal_batches, obs.legal_slots), scores)
 
     def _value_logits(self, encoded: Tensor, validity: Tensor) -> Tensor:
+        if self.value_pool is not None:
+            return self.value_head(self.value_pool(encoded, validity=validity))
         projected = self.value_head[1](self.value_head[0](encoded))
         projected = projected.masked_fill((validity == 0).unsqueeze(-1), 0)
         pooled = projected.sum(dim=1) / validity.sum(dim=1, keepdim=True)

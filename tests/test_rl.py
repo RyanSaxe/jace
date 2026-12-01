@@ -9,6 +9,8 @@ scale, and end-to-end self-play plus frozen historical snapshot rollouts on v11 
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import managym
 import numpy as np
 import pytest
@@ -16,6 +18,7 @@ import torch
 from torch import nn
 
 from jace.collect.agent import build_agent
+from jace.policy import move_to_device
 from jace.rl import (
     DampedSchedule,
     DecaySchedule,
@@ -30,16 +33,23 @@ from jace.rl import (
     all_rows,
     bucketed_minibatch_order,
     damped_policy_loss,
+    forward_kl,
     gae_wdl,
     load_snapshot,
+    logit_z_loss,
     monte_carlo,
     policy_log_probs,
     ppo_loss,
     reverse_kl,
     top_fraction,
     train_self_play,
+    update_step,
 )
 from jace.rl.rollout import DeckSource, RolloutBatch, RolloutCollector, RolloutCollectorConfig
+from jace.train._full_data_cli import parse_full_data_args
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_gae_wdl_cuts_credit_strictly_at_episode_boundaries() -> None:
@@ -357,3 +367,122 @@ def test_epoch_catalog_cache_updates_semantic_card_weights() -> None:
     ]
     assert max(deltas) > 0.0
     assert all(np.isfinite(delta) for delta in deltas)
+
+
+def test_z_loss_penalizes_large_logit_scale_and_produces_finite_gradients() -> None:
+    legal = torch.tensor([[True, True, False], [True, False, False], [True, True, True]])
+    small_logits = torch.tensor([[0.2, -0.2, 50.0], [10.0, 0.0, 0.0], [0.1, 0.0, -0.1]], requires_grad=True)
+    large_logits = torch.tensor([[10.2, 9.8, 50.0], [10.0, 0.0, 0.0], [10.1, 10.0, 9.9]], requires_grad=True)
+    value_logits = torch.zeros((3, 3), requires_grad=True)
+    beh_logs = policy_log_probs(small_logits.detach(), legal)
+    ref = torch.tensor([[0.5, 0.5, 0.0], [1.0, 0.0, 0.0], [1 / 3, 1 / 3, 1 / 3]])
+    base_kwargs = {
+        "value_output": value_logits,
+        "actions": torch.tensor([0, 0, 1]),
+        "advantages": torch.tensor([0.1, 0.1, -0.1]),
+        "value_targets": torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
+        "behavior_logs": beh_logs,
+        "reference_probs": ref,
+        "legal_mask": legal,
+        "policy_mask": torch.tensor([True, True, True]),
+    }
+
+    # Single-action row (row 1) is excluded from z-loss even when its logit is 10.0.
+    z_small = logit_z_loss(small_logits, legal_mask=legal)
+    z_large = logit_z_loss(large_logits, legal_mask=legal)
+    assert float(z_large.item()) > float(z_small.item()) + 100.0
+
+    no_z = damped_policy_loss(z_loss_coef=0.0)(PolicyBatch(logits=large_logits, **base_kwargs))
+    assert no_z.z_loss == 0.0
+
+    with_z = damped_policy_loss(z_loss_coef=1e-2)(PolicyBatch(logits=large_logits, **base_kwargs))
+    assert with_z.z_loss > 100.0
+    assert float(with_z.total.item()) > float(no_z.total.item())
+    with_z.total.backward()
+    assert large_logits.grad is not None
+    assert bool(torch.isfinite(large_logits.grad).all())
+    # Illegal slot (row 0 col 2) and single-action row (row 1) get zero z-loss gradient.
+    assert float(large_logits.grad[0, 2].item()) == 0.0
+    assert float(large_logits.grad[0, 0].item()) > 0.0
+    assert float(large_logits.grad[0, 1].item()) > 0.0
+
+
+def test_ppg_critic_epochs_updates_critic_while_constraining_policy_kl(tmp_path: Path) -> None:
+    agent, obs_space = build_agent(
+        hidden_dim=32, attention_layers=1, backbone="modern", bucketed_shapes=True, live_tokens=False
+    )
+    deck = managym.Deck({"Mountain": 24, "Llanowar Elves": 16})
+    source = DeckSource(decks=(deck, deck), decklists="closed", sampling="uniform-independent-v1")
+    rollout_cfg = RolloutCollectorConfig(num_envs=2, seed=11, collect_device="cpu")
+    with RolloutCollector(obs_space, rollout_cfg, deck_source=source) as collector:
+        batch = collector.collect(agent, steps_per_env=6)
+
+    # First verify full RL + z_loss + PPG critic epochs runs cleanly end-to-end.
+    optimizer = torch.optim.Adam(agent.parameters(), lr=5e-4)
+    stats = update_step(
+        agent,
+        optimizer,
+        batch=batch,
+        credit=gae_wdl(gamma=1.0, lam_policy=0.5, lam_value=0.8),
+        select=all_rows,
+        loss=damped_policy_loss(z_loss_coef=1e-4),
+        config=UpdateConfig(epochs=1, minibatch_size=32, max_grad_norm=0.267, device="cpu", critic_epochs=2),
+        rng=np.random.default_rng(17),
+    )
+    assert np.isfinite(stats.policy_loss)
+    assert np.isfinite(stats.value_loss)
+    assert stats.z_loss >= 0.0
+    assert np.isfinite(stats.z_loss)
+    assert stats.critic_value_loss > 0.0
+    assert np.isfinite(stats.critic_value_loss)
+    assert stats.critic_kl >= 0.0
+    assert np.isfinite(stats.critic_kl)
+
+    # Now run pure PPG critic phase (epochs=0, critic_epochs=2) and verify critic weights move while KL stays small.
+    prepared = move_to_device(agent.prepare(batch.observations, inference=True), torch.device("cpu"))
+    with torch.no_grad():
+        pre_logits, _ = agent.forward_distribution(prepared)
+        pre_logs = policy_log_probs(pre_logits, prepared.legal.bool())
+    before_critic = {name: p.detach().clone() for name, p in agent.value_head.named_parameters()}
+    ppg_stats = update_step(
+        agent,
+        optimizer,
+        batch=batch,
+        credit=gae_wdl(gamma=1.0, lam_policy=0.5, lam_value=0.8),
+        select=all_rows,
+        loss=damped_policy_loss(),
+        config=UpdateConfig(
+            epochs=0, minibatch_size=32, max_grad_norm=0.267, device="cpu", critic_epochs=2, ppg_kl_coef=1.0
+        ),
+        rng=np.random.default_rng(19),
+    )
+    with torch.no_grad():
+        post_logits, _ = agent.forward_distribution(prepared)
+        post_logs = policy_log_probs(post_logits, prepared.legal.bool())
+        kl_drift = float(forward_kl(pre_logs, post_logs, legal_mask=prepared.legal.bool()).mean().item())
+    critic_delta = max(
+        float((p.detach() - before_critic[name]).abs().max().item()) for name, p in agent.value_head.named_parameters()
+    )
+    assert critic_delta > 0.0
+    assert ppg_stats.critic_value_loss > 0.0
+    assert kl_drift < 0.05
+
+    cfg = parse_full_data_args(
+        [
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "exp3-check",
+            "--decks-path",
+            str(tmp_path / "decks.pt"),
+            "--backbone",
+            "modern",
+            "--z-loss-coef",
+            "1e-4",
+            "--critic-epochs",
+            "2",
+        ]
+    )
+    assert cfg.backbone == "modern"
+    assert cfg.z_loss_coef == pytest.approx(1e-4)
+    assert cfg.critic_epochs == 2

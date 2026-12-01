@@ -8,7 +8,7 @@ process constructs identical v11 observation capacities (including optional
 
 from __future__ import annotations
 
-from jace.policy import ObservationSpec, PolicyNet, PolicySpec
+from jace.policy import BackboneKind, ObservationSpec, PolicyNet, PolicySpec
 from jace.rl import (
     CreditFn,
     DampedSchedule,
@@ -34,6 +34,7 @@ def build_agent(
     attention_layers: int = 2,
     stream_norm: bool = False,
     focus_film: bool = False,
+    backbone: BackboneKind = "legacy",
     bucketed_shapes: bool = True,
     live_tokens: bool = False,
 ) -> tuple[PolicyNet, ObservationSpec]:
@@ -45,6 +46,7 @@ def build_agent(
         policy_film=True,
         focus_film=focus_film,
         stream_norm=stream_norm,
+        backbone=backbone,
     )
     return PolicyNet(obs_spec, policy_spec, bucketed_shapes=bucketed_shapes, live_tokens=live_tokens), obs_spec
 
@@ -61,6 +63,7 @@ def build_damped_rl_components(
     collection_kl: float,
     magnet_kl: float,
     value_coef: float,
+    z_loss_coef: float = 0.0,
     schedule_kind: str,
     schedule_decay: float,
 ) -> tuple[CreditFn, SelectFn, LossFn, LossScheduleFn | None]:
@@ -71,7 +74,11 @@ def build_damped_rl_components(
         else top_fraction(0.5 if select_kind == "top50" else 0.25, minimum=min_advantage)
     )
     default_loss = damped_policy_loss(
-        clip=clip, collection_kl=collection_kl, magnet_kl=magnet_kl, value_coef=value_coef
+        clip=clip,
+        collection_kl=collection_kl,
+        magnet_kl=magnet_kl,
+        value_coef=value_coef,
+        z_loss_coef=z_loss_coef,
     )
     if schedule_kind == "none":
         return credit, select, default_loss, None
@@ -91,7 +98,13 @@ def build_damped_rl_components(
         return (
             lr,
             tau,
-            damped_policy_loss(clip=clip, collection_kl=collection_kl, magnet_kl=tau, value_coef=value_coef),
+            damped_policy_loss(
+                clip=clip,
+                collection_kl=collection_kl,
+                magnet_kl=tau,
+                value_coef=value_coef,
+                z_loss_coef=z_loss_coef,
+            ),
         )
 
     return credit, select, default_loss, _loss_for_update

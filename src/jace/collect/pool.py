@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
     from pathlib import Path
 
-    from jace.policy import ObservationSpec, PolicyNet
+    from jace.policy import BackboneKind, ObservationSpec, PolicyNet
     from jace.rl.pool import SnapshotEntry
 
 __all__ = (
@@ -86,6 +86,7 @@ class WorkerPoolConfig:
     steps_per_env: int
     hidden_dim: int
     attention_layers: int
+    backbone: BackboneKind = "legacy"
     stream_norm: bool = False
     focus_film: bool = False
     seed: int = 1
@@ -107,6 +108,7 @@ def _build_worker_agent(cfg: WorkerPoolConfig) -> tuple[PolicyNet, ObservationSp
         attention_layers=cfg.attention_layers,
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
+        backbone=cfg.backbone,
         bucketed_shapes=True,
         live_tokens=False,
     )
