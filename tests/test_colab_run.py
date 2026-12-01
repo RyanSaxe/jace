@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from _colab_remote import sync_once
 from colab_run import (
     ColabRunConfig,
     CommandResult,
@@ -55,12 +56,14 @@ class _RecordingRunner:
         fail_on_subcommand: str | None = None,
         fail_gzip_ssh: bool = False,
         remote_sha_status: str = "SHA_MISSING",
+        remote_artifacts: Sequence[tuple[str, int]] = (),
         exec_responses: Sequence[CommandResult | Exception] = (CommandResult(0, "ALIVE=False EXIT=0\n"),),
     ) -> None:
         self.calls: list[_Call] = []
         self._fail_on_subcommand = fail_on_subcommand
         self._fail_gzip_ssh = fail_gzip_ssh
         self._remote_sha_status = remote_sha_status
+        self._remote_artifacts = tuple(remote_artifacts)
         self._exec_responses = list(exec_responses)
 
     def __call__(
@@ -88,6 +91,9 @@ class _RecordingRunner:
             return CommandResult(0, f"{self._remote_sha_status}\n")
         if input_text and "subprocess.Popen" in input_text:
             return CommandResult(0, "LAUNCHED pid=42\n")
+        if input_text and "('games', 'forensics')" in input_text:
+            listing = "".join(f"ARTIFACT\t{rel}\t{size}\n" for rel, size in self._remote_artifacts)
+            return CommandResult(0, listing)
         next_resp = self._exec_responses.pop(0) if self._exec_responses else CommandResult(0, "ALIVE=False EXIT=0\n")
         if isinstance(next_resp, Exception):
             raise next_resp
@@ -175,6 +181,7 @@ def test_setup_failure_stops_vm_without_syncing_and_download_errors_still_stop(t
         "ssh",
         "exec",
         "exec",
+        "exec",
         "download",
         "download",
         "download",
@@ -245,9 +252,13 @@ def test_poll_loop_recovers_timeout_syncs_periodically_and_returns_remote_exit(t
         sync_interval_s=1,
     )
     assert run_colab_training(cfg, runner=runner) == 7
-    exec_calls = [call for call in runner.calls if call.cmd[4] == "exec"]
-    assert len(exec_calls) == 4  # 1 detached launch + 3 poll ticks
-    assert all(call.timeout == 90.0 for call in exec_calls)
+    poll_execs = [
+        call
+        for call in runner.calls
+        if call.cmd[4] == "exec" and call.input_text and "ALIVE={alive}" in call.input_text
+    ]
+    assert len(poll_execs) == 3
+    assert all(call.timeout == 90.0 for call in poll_execs)
     download_calls = [call for call in runner.calls if call.cmd[4] == "download"]
     assert len(download_calls) == 12  # 3 periodic ticks * 3 files + final sync * 3 files
     assert runner.subcommands()[-2:] == ["stop", "usage"]
@@ -636,3 +647,80 @@ def test_keep_vm_and_reuse_session_lifecycle_and_cli_parsing(
                 "--dry-run",
             ]
         )
+
+
+def test_incremental_sync_downloads_new_games_and_forensics_without_redownloading(tmp_path: Path) -> None:
+    decks = _make_decks(tmp_path)
+    backup_dir = tmp_path / "backup-artifacts"
+    (backup_dir / "games").mkdir(parents=True)
+    (backup_dir / "forensics").mkdir(parents=True)
+
+    # Already synced locally with matching size -> must not be re-downloaded.
+    (backup_dir / "games" / "eval-iter-0050.jsonl").write_bytes(b"g" * 128)
+    (backup_dir / "forensics" / "iter-0050.json").write_bytes(b"f" * 64)
+    # Empty 0-byte local placeholder -> must be downloaded cleanly.
+    (backup_dir / "games" / "eval-iter-0075.jsonl").write_bytes(b"")
+
+    remote_artifacts = (
+        ("games/eval-iter-0050.jsonl", 128),
+        ("games/eval-iter-0075.jsonl", 256),
+        ("games/eval-iter-0100.jsonl", 512),
+        ("games/eval-iter-0100.jsonl.partial", 100),
+        ("forensics/iter-0050.json", 64),
+        ("forensics/iter-0100.json", 200),
+        ("forensics/summary.md", 80),
+    )
+    runner = _RecordingRunner(remote_artifacts=remote_artifacts)
+    cfg = ColabRunConfig(
+        session="sync-artifacts",
+        decks_path=decks,
+        backup_dir=backup_dir,
+        run_id="run-art",
+        poll_interval_s=0,
+        sync_interval_s=0,
+    )
+    remote_dir = "/content/runs/colab/run-art"
+    sync_once(cfg, remote_run_dir=remote_dir, runner=runner)
+
+    downloaded = [(call.cmd[7], call.cmd[8]) for call in runner.calls if call.cmd[4] == "download"]
+    downloaded_remotes = [remote for remote, _ in downloaded]
+    assert f"{remote_dir}/games/eval-iter-0100.jsonl" in downloaded_remotes
+    assert f"{remote_dir}/games/eval-iter-0075.jsonl" in downloaded_remotes
+    assert f"{remote_dir}/forensics/iter-0100.json" in downloaded_remotes
+    assert f"{remote_dir}/forensics/summary.md" in downloaded_remotes
+    assert f"{remote_dir}/games/eval-iter-0050.jsonl" not in downloaded_remotes
+    assert f"{remote_dir}/forensics/iter-0050.json" not in downloaded_remotes
+    assert f"{remote_dir}/games/eval-iter-0100.jsonl.partial" not in downloaded_remotes
+    assert (
+        f"{remote_dir}/games/eval-iter-0100.jsonl",
+        str(backup_dir / "games" / "eval-iter-0100.jsonl"),
+    ) in downloaded
+    assert (f"{remote_dir}/forensics/iter-0100.json", str(backup_dir / "forensics" / "iter-0100.json")) in downloaded
+
+    # Once downloaded files exist locally with matching size, a follow-up sync skips them.
+    (backup_dir / "games" / "eval-iter-0075.jsonl").write_bytes(b"g" * 256)
+    (backup_dir / "games" / "eval-iter-0100.jsonl").write_bytes(b"g" * 512)
+    (backup_dir / "forensics" / "iter-0100.json").write_bytes(b"f" * 200)
+    (backup_dir / "forensics" / "summary.md").write_bytes(b"m" * 80)
+
+    second_runner = _RecordingRunner(remote_artifacts=remote_artifacts)
+    sync_once(cfg, remote_run_dir=remote_dir, runner=second_runner)
+    second_remotes = [call.cmd[7] for call in second_runner.calls if call.cmd[4] == "download"]
+    assert not any("/games/" in path or "/forensics/" in path for path in second_remotes)
+
+    # Fresh backup_dir without games/ or forensics/ has parent directories created before download.
+    fresh_backup = tmp_path / "fresh-backup"
+    fresh_cfg = ColabRunConfig(
+        session="sync-fresh",
+        decks_path=decks,
+        backup_dir=fresh_backup,
+        run_id="run-art",
+        poll_interval_s=0,
+        sync_interval_s=0,
+    )
+    fresh_runner = _RecordingRunner(
+        remote_artifacts=(("games/eval-iter-0100.jsonl", 512), ("forensics/iter-0100.json", 200))
+    )
+    sync_once(fresh_cfg, remote_run_dir=remote_dir, runner=fresh_runner)
+    assert (fresh_backup / "games").is_dir()
+    assert (fresh_backup / "forensics").is_dir()

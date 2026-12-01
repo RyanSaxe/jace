@@ -2,8 +2,8 @@
 
 Defines the Colab launcher configuration and command protocols (`ColabRunConfig`,
 `CommandResult`, `CommandRunner`), remote bootstrap/launch/poll code generation,
-gzipped SSH stdin and chunked SHA-256 uploads, incremental snapshot downloads, and
-dry-run plan formatting.
+gzipped SSH stdin and chunked SHA-256 uploads, incremental checkpoint/games/forensics
+downloads, and dry-run plan formatting.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ __all__ = (
     "REMOTE_REPO_DIR",
     "REMOTE_RUNS_DIR",
     "RESUME_FILENAME",
+    "SYNC_ARTIFACT_SUFFIXES",
     "TRANSFER_TIMEOUT_S",
     "ColabRunConfig",
     "CommandResult",
@@ -53,9 +54,12 @@ __all__ = (
     "build_train_args",
     "extract_int_flag",
     "format_dry_run_plan",
+    "incremental_artifact_targets",
     "incremental_snapshot_targets",
     "is_checkpoint_artifact",
     "is_checkpoint_artifact_name",
+    "is_sync_artifact",
+    "list_remote_artifacts",
     "planned_commands",
     "prepare_resume_dirs_command",
     "provision_command",
@@ -95,6 +99,10 @@ REMOTE_EXIT_FILE = "/content/train.exit"
 REMOTE_LOG_FILE = "/content/train.log"
 RESUME_FILENAME = "resume-state.pt"
 CHECKPOINT_SUFFIXES: tuple[str, ...] = (".safetensors", ".policy.json")
+SYNC_ARTIFACT_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "games": (".jsonl",),
+    "forensics": (".json", ".jsonl", ".md"),
+}
 REMOTE_EXEC_TIMEOUT_S = 45
 TRANSFER_TIMEOUT_S = 600.0
 
@@ -528,6 +536,73 @@ def upload_file(
     return True
 
 
+def is_sync_artifact(subdir: str, name: str) -> bool:
+    if not name or "/" in name or "\\" in name or name in {".", ".."}:
+        return False
+    suffixes = SYNC_ARTIFACT_SUFFIXES.get(subdir)
+    return suffixes is not None and name.endswith(suffixes)
+
+
+def _parse_artifact_line(line: str) -> tuple[str, int] | None:
+    tag, sep1, rest = line.strip().partition("\t")
+    rel_path, sep2, size_raw = rest.partition("\t")
+    if tag != "ARTIFACT" or not sep1 or not sep2 or not size_raw.isdigit():
+        return None
+    subdir, sep, name = rel_path.partition("/")
+    if not sep or not is_sync_artifact(subdir, name):
+        return None
+    return (f"{subdir}/{name}", int(size_raw))
+
+
+def list_remote_artifacts(
+    cfg: ColabRunConfig,
+    *,
+    remote_run_dir_path: str,
+    runner: CommandRunner,
+) -> list[tuple[str, int]]:
+    list_code = (
+        "import pathlib\n"
+        f"root = pathlib.Path({remote_run_dir_path!r})\n"
+        "for sub in ('games', 'forensics'):\n"
+        "    d = root / sub\n"
+        "    if d.is_dir():\n"
+        "        for p in sorted(d.iterdir()):\n"
+        "            if p.is_file():\n"
+        "                print(f'ARTIFACT\\t{sub}/{p.name}\\t{p.stat().st_size}')\n"
+    )
+    try:
+        result = runner(
+            (*COLAB_CMD, "exec", "-s", cfg.session, "--timeout", str(REMOTE_EXEC_TIMEOUT_S)),
+            check=False,
+            input_text=list_code,
+            timeout=90.0,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        _LOGGER.warning("remote artifact listing failed for %s: %s", remote_run_dir_path, exc)
+        return []
+    if result.returncode != 0:
+        return []
+    return [item for line in result.stdout.splitlines() if (item := _parse_artifact_line(line)) is not None]
+
+
+def incremental_artifact_targets(
+    backup_dir: Path,
+    *,
+    remote_run_dir_path: str,
+    remote_artifacts: Sequence[tuple[str, int]],
+) -> list[tuple[str, Path]]:
+    targets: list[tuple[str, Path]] = []
+    for rel_path, remote_size in sorted(set(remote_artifacts)):
+        subdir, sep, name = rel_path.partition("/")
+        if not sep or not is_sync_artifact(subdir, name) or remote_size <= 0:
+            continue
+        local_path = backup_dir / subdir / name
+        if local_path.is_file() and local_path.stat().st_size >= remote_size:
+            continue
+        targets.append((f"{remote_run_dir_path}/{subdir}/{name}", local_path))
+    return targets
+
+
 def incremental_snapshot_targets(
     backup_dir: Path,
     *,
@@ -553,6 +628,7 @@ def sync_once(
     snapshot_names: Sequence[str] | set[str] = (),
 ) -> None:
     (cfg.backup_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+    remote_artifacts = list_remote_artifacts(cfg, remote_run_dir_path=remote_run_dir, runner=runner)
     targets = [
         *sync_targets(cfg.backup_dir, remote_run_dir_path=remote_run_dir),
         *incremental_snapshot_targets(
@@ -560,8 +636,14 @@ def sync_once(
             remote_run_dir_path=remote_run_dir,
             snapshot_names=snapshot_names,
         ),
+        *incremental_artifact_targets(
+            cfg.backup_dir,
+            remote_run_dir_path=remote_run_dir,
+            remote_artifacts=remote_artifacts,
+        ),
     ]
     for remote_path, local_path in targets:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = (*COLAB_CMD, "download", "-s", cfg.session, remote_path, str(local_path))
         try:
             result = runner(cmd, check=False, timeout=TRANSFER_TIMEOUT_S)

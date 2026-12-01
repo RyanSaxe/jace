@@ -71,6 +71,8 @@ class _FakeRunner:
         if len(cmd) > 4 and cmd[4] == "exec":
             if input_text and "subprocess.Popen" in input_text:
                 return CommandResult(0, "LAUNCHED pid=10\n")
+            if input_text and "('games', 'forensics')" in input_text:
+                return CommandResult(0, "")
             return self._exec_responses.pop(0) if self._exec_responses else CommandResult(0, "ALIVE=False EXIT=0\n")
         return CommandResult(0)
 

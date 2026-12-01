@@ -104,9 +104,10 @@ rejects `shape=hm`. On CUDA runtimes, `jace.train.full_data` defaults
 `--precision auto` to `bf16` and enables `--live-tokens` automatically (with
 `--stream-norm` and `--focus-film` available as architecture flags). A
 tunnel-free `colab exec` loop polls every 5 minutes (avoiding the 3-hour idle
-timeout), syncs `metrics.jsonl`, `config.json`, and
-`checkpoints/resume-state.pt` every `--sync-interval-s`, and stops the VM unless
-`--keep-vm` is set. Arguments after `--` forward to `jace.train.full_data`.
+timeout), syncs `metrics.jsonl`, `config.json`, `checkpoints/resume-state.pt`,
+and incremental `games/` replays and `forensics/` reports every
+`--sync-interval-s`, and stops the VM unless `--keep-vm` is set. Arguments after
+`--` forward to `jace.train.full_data`.
 
 ```sh
 # Dry-run: inspect commands and bootstrap script (drop --dry-run to launch)
