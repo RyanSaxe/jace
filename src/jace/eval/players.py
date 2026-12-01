@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Protocol
 import managym
 
 from jace.eval.deals import EnsemblePolicyPlayer, PolicyPlayer
+from jace.heuristic import JaceHeuristic
 from jace.policy import load_policy
 
 if TYPE_CHECKING:
@@ -229,12 +230,19 @@ def _open_heuristic(*, seed: int = 0, deterministic: bool = True) -> Generator[P
 
 
 @contextmanager
+def _open_jace_heuristic(*, seed: int = 0, deterministic: bool = True) -> Generator[PlayerHandle]:
+    _ = seed, deterministic
+    yield JaceHeuristic()
+
+
+@contextmanager
 def _open_random(*, seed: int = 0, deterministic: bool = True) -> Generator[PlayerHandle]:
     _ = deterministic
     yield _RandomPlayerHandle(seed=seed)
 
 
 register_player("heuristic", _open_heuristic)
+register_player("jace-heuristic", _open_jace_heuristic)
 register_player("random", _open_random)
 
 

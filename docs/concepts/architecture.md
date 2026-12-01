@@ -103,10 +103,14 @@ Opening hands, mana screw, and play/draw order introduce large single-game
 variance. `jace.eval` and `jace.studio` separate real policy gains from deal
 noise:
 
-- **Unified players and mirrored deals (`jace.eval.players`, `jace.eval.deals`,
-  `jace.eval.parallel`).** Every built-in bot, checkpoint, or ensemble resolves
-  through one player registry and plays two mirrored legs per deal (identical
-  decklists and shuffles, swapped seats) on held-out CRC-32 decks.
+- **Unified players, standalone heuristic, and mirrored deals
+  (`jace.eval.players`, `jace.heuristic`, `jace.eval.deals`,
+  `jace.eval.parallel`).** Every built-in bot (including the standalone
+  set-agnostic `jace-heuristic` baseline with compiled card profiles, mana
+  subset packing, multi-blocker combat solving, and selective 1-ply
+  `env.clone_env()` lookahead), checkpoint, or ensemble resolves through one
+  player registry and plays two mirrored legs per deal (identical decklists and
+  shuffles, swapped seats) on held-out CRC-32 decks.
 - **Adaptive judging, Arena, and puzzles (`jace.train.harness`,
   `jace.eval.arena`, `jace.eval.puzzles`, `jace.eval.forensics`,
   `jace.eval.diffs`).** Sequential stages (`100 -> 200 -> 500` deals) stop early
