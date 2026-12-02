@@ -133,7 +133,81 @@ def _fill_from_pool(
     return hand
 
 
-def _materialize_open_world(
+def _parse_hand_constraints(constraints_json: str) -> tuple[int, dict[str, int], dict[str, int]]:
+    constraints = json.loads(constraints_json)
+    hand_size = int(constraints.get("hand_size", 0))
+    known_hand = {str(k): count for k, v in constraints.get("known_hand", {}).items() if (count := int(v)) > 0}
+    remaining_pool = {
+        str(k): rem for k, v in constraints.get("pool", {}).items() if (rem := int(v) - known_hand.get(str(k), 0)) > 0
+    }
+    return hand_size, known_hand, remaining_pool
+
+
+def _fits_hidden_slots(candidate: Mapping[str, int], *, hidden_slots: int, remaining_pool: Mapping[str, int]) -> bool:
+    if sum(candidate.values()) != hidden_slots:
+        return False
+    return all(0 <= count <= remaining_pool.get(name, 0) for name, count in candidate.items())
+
+
+def _sample_hidden_from_pool(
+    remaining_pool: dict[str, int],
+    *,
+    belief: BeliefState,
+    known_hand: Mapping[str, int],
+    hidden_slots: int,
+    overrides: BeliefOverride | None,
+    world_seed: int,
+    unmaterialized_pins: set[str],
+) -> dict[str, int]:
+    pins = _hidden_pins(overrides, known_hand=known_hand)
+    hidden = _place_constrained_pins(
+        pins, pool=remaining_pool, budget=hidden_slots, unmaterialized_pins=unmaterialized_pins
+    )
+    excluded = overrides.excluded_cards if overrides is not None else frozenset()
+    return _fill_from_pool(
+        hidden,
+        pool=remaining_pool,
+        belief=belief,
+        excluded=excluded,
+        needed=hidden_slots,
+        rng=random.Random(world_seed),
+    )
+
+
+def _build_full_hand_from_constraints(
+    constraints_json: str,
+    belief: BeliefState,
+    *,
+    overrides: BeliefOverride | None,
+    world_seed: int,
+    unmaterialized_pins: set[str],
+    preferred_hidden: Mapping[str, int] | None = None,
+) -> dict[str, int] | None:
+    hand_size, known_hand, remaining_pool = _parse_hand_constraints(constraints_json)
+    hidden_slots = max(0, hand_size - sum(known_hand.values()))
+    if hidden_slots == 0:
+        unmaterialized_pins.update(_hidden_pins(overrides, known_hand=known_hand))
+        return None
+    if preferred_hidden is not None and _fits_hidden_slots(
+        preferred_hidden, hidden_slots=hidden_slots, remaining_pool=remaining_pool
+    ):
+        hidden = dict(preferred_hidden)
+    else:
+        hidden = _sample_hidden_from_pool(
+            remaining_pool,
+            belief=belief,
+            known_hand=known_hand,
+            hidden_slots=hidden_slots,
+            overrides=overrides,
+            world_seed=world_seed,
+            unmaterialized_pins=unmaterialized_pins,
+        )
+    full_hand = dict(known_hand)
+    _add_counts(full_hand, hidden)
+    return full_hand
+
+
+def _materialize_from_constraints(
     env: managym.Env,
     belief: BeliefState,
     *,
@@ -141,26 +215,23 @@ def _materialize_open_world(
     overrides: BeliefOverride | None,
     world_seed: int,
     unmaterialized_pins: set[str],
+    preferred_hidden: Mapping[str, int] | None = None,
+    determinize_when_full: bool = False,
 ) -> managym.Env:
     constraints_json = env.hidden_hand_constraints_json(viewer)
-    constraints = json.loads(constraints_json)
-    known_hand = {str(k): int(v) for k, v in constraints.get("known_hand", {}).items()}
-    hidden_slots = max(0, int(constraints.get("hand_size", 0)) - sum(known_hand.values()))
-    if hidden_slots == 0:
-        return env.snapshot().restore(managym.RestoreOptions.determinize(viewer=viewer, seed=world_seed))
-    pool = {str(k): int(v) for k, v in constraints.get("pool", {}).items() if int(v) > 0}
-    pins = _hidden_pins(overrides, known_hand=known_hand)
-    target_hand = _place_constrained_pins(pins, pool=pool, budget=hidden_slots, unmaterialized_pins=unmaterialized_pins)
-    excluded = overrides.excluded_cards if overrides is not None else frozenset()
-    _fill_from_pool(
-        target_hand,
-        pool=pool,
-        belief=belief,
-        excluded=excluded,
-        needed=hidden_slots,
-        rng=random.Random(world_seed),
+    full_hand = _build_full_hand_from_constraints(
+        constraints_json,
+        belief,
+        overrides=overrides,
+        world_seed=world_seed,
+        unmaterialized_pins=unmaterialized_pins,
+        preferred_hidden=preferred_hidden,
     )
-    return env.materialize_sampled_hand(viewer, constraints_json, target_hand, world_seed)
+    if full_hand is None:
+        if determinize_when_full:
+            return env.snapshot().restore(managym.RestoreOptions.determinize(viewer=viewer, seed=world_seed))
+        return env
+    return env.materialize_sampled_hand(viewer, constraints_json, full_hand, world_seed)
 
 
 def _place_closed_pins(
@@ -247,7 +318,8 @@ def _materialize_closed_world(
     viewer_obs = env.observation_for_player(viewer)
     known_hand = extract_revealed_hand_cards(viewer_obs, hero_seat=viewer)
     actual_hand_size = int(viewer_obs.opponent.zone_counts[int(ZoneEnum.HAND)])
-    hidden_slots = max(0, actual_hand_size - sum(known_hand.values()))
+    unknown_main_slots = max(0, int(known.main_size) - sum(known.known_main.values()))
+    hidden_slots = max(0, min(actual_hand_size - sum(known_hand.values()), unknown_main_slots))
     catalog = _eligible_catalog_cards()
     rng = random.Random(world_seed)
     target_hand = _sample_closed_hand(
@@ -267,10 +339,15 @@ def _materialize_closed_world(
     if (sb_pad := int(known.sideboard_size) - sum(proposed_sb.values())) > 0:
         proposed_sb[_FALLBACK_BASIC] = proposed_sb.get(_FALLBACK_BASIC, 0) + sb_pad
     branch = env.hypothesize_decklist(known, managym.Deck(proposed_main, proposed_sb or None), world_seed)
-    if hidden_slots == 0:
-        return branch
-    constraints_json = branch.hidden_hand_constraints_json(viewer)
-    return branch.materialize_sampled_hand(viewer, constraints_json, target_hand, world_seed)
+    return _materialize_from_constraints(
+        branch,
+        belief,
+        viewer=viewer,
+        overrides=overrides,
+        world_seed=world_seed,
+        unmaterialized_pins=unmaterialized_pins,
+        preferred_hidden=target_hand,
+    )
 
 
 def materialize_world(
@@ -285,13 +362,14 @@ def materialize_world(
     viewer = 1 - opp_seat
     known = env.known_decklist(viewer)
     if known.complete:
-        return _materialize_open_world(
+        return _materialize_from_constraints(
             env,
             belief,
             viewer=viewer,
             overrides=overrides,
             world_seed=world_seed,
             unmaterialized_pins=unmaterialized_pins,
+            determinize_when_full=True,
         )
     return _materialize_closed_world(
         env,
