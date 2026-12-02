@@ -63,9 +63,10 @@ class _FakeRunner:
         check: bool = True,
         input_text: str | None = None,
         input_bytes: bytes | None = None,
+        capture_bytes: bool = False,
         timeout: float | None = None,
     ) -> CommandResult:
-        del check, input_bytes, timeout
+        del check, input_bytes, capture_bytes, timeout
         cmd = tuple(args)
         self.calls.append(cmd)
         if len(cmd) > 4 and cmd[4] == "exec":
