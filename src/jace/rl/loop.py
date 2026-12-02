@@ -54,7 +54,10 @@ from jace.rl.select import SelectFn, bucketed_minibatch_order, training_row_inde
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
+    import managym
     from torch.optim import Optimizer
+
+    from jace.policy import PreparedBatch
 
 __all__ = (
     "AuxLossFn",
@@ -163,6 +166,30 @@ def _minibatch_step(
     return metrics, grad_norm
 
 
+def _prepare_minibatch(
+    agent: PolicyNet,
+    *,
+    batch: RolloutBatch,
+    idx: np.ndarray,
+    device: torch.device,
+    inference: bool = False,
+) -> tuple[managym.ObservationBatch, PreparedBatch[torch.Tensor]]:
+    mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
+    mb_belief_rows = None if batch.belief_card_rows is None else batch.belief_card_rows[idx]
+    mb_belief_probs = None if batch.belief_probs is None else batch.belief_probs[idx]
+    obs_t = move_to_device(
+        agent.prepare(
+            mb_obs,
+            inference=inference,
+            include_programs=False,
+            belief_card_rows=mb_belief_rows,
+            belief_probs=mb_belief_probs,
+        ),
+        device,
+    )
+    return mb_obs, obs_t
+
+
 @torch.no_grad()
 def _cache_old_policy_logs(
     agent: PolicyNet,
@@ -181,8 +208,7 @@ def _cache_old_policy_logs(
     try:
         for start in range(0, len(indexes), minibatch_size):
             idx = indexes[start : start + minibatch_size]
-            mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
-            obs_t = move_to_device(agent.prepare(mb_obs, inference=True, include_programs=False), device)
+            _, obs_t = _prepare_minibatch(agent, batch=batch, idx=idx, device=device, inference=True)
             with _forward_autocast(precision, device):
                 logits, _ = agent.forward_distribution(obs_t)
             logs = policy_log_probs(logits.float(), obs_t.legal.bool()).cpu()
@@ -265,8 +291,7 @@ def _run_critic_phase(
         with _epoch_catalog_cache(agent, optimizer, max_grad_norm=config.max_grad_norm) as catalog_pair:
             for start in range(0, len(order), config.minibatch_size):
                 idx = order[start : start + config.minibatch_size]
-                mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
-                obs_t = move_to_device(agent.prepare(mb_obs, include_programs=False), device)
+                _, obs_t = _prepare_minibatch(agent, batch=batch, idx=idx, device=device)
                 with _forward_autocast(config.precision, device):
                     logits, value_output = agent.forward_distribution(obs_t)
                 logits, value_output = logits.float(), value_output.float()
@@ -398,8 +423,7 @@ def update_step(
         with _epoch_catalog_cache(agent, optimizer, max_grad_norm=config.max_grad_norm) as catalog_pair:
             for start in range(0, len(order), config.minibatch_size):
                 idx = order[start : start + config.minibatch_size]
-                mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
-                obs_t = move_to_device(agent.prepare(mb_obs, include_programs=False), device)
+                mb_obs, obs_t = _prepare_minibatch(agent, batch=batch, idx=idx, device=device)
                 with _forward_autocast(config.precision, device):
                     logits, value_output = agent.forward_distribution(obs_t)
                 logits, value_output = logits.float(), value_output.float()

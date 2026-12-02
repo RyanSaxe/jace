@@ -34,7 +34,9 @@ from jace.collect.decks import (
 from jace.collect.local import LocalCollectorConfig, LocalShardedCollector
 from jace.collect.pool import MultiProcessCollector, WorkerPoolConfig
 from jace.eval import (
+    BeliefPolicySpec,
     Deal,
+    PlayerSpec,
     ProbeState,
     build_human_deals,
     capture_probes,
@@ -118,11 +120,14 @@ def _evaluate_configured_opponents(
 ) -> tuple[dict[str, object], dict[str, object]]:
     payload_entries: dict[str, object] = {}
     metric_entries: dict[str, object] = {}
+    hero_spec: PlayerSpec = (
+        BeliefPolicySpec(checkpoint=ckpt_path, belief_cond=cfg.belief_cond) if cfg.belief_cond.enabled else ckpt_path
+    )
     for idx, opp_name in enumerate(cfg.eval_opponents):
         opp_spec = resolve_player_spec(opp_name, runs_dir=cfg.runs_dir)
         score = summarize_paired_deals(
             play_deals_parallel(
-                ckpt_path,
+                hero_spec,
                 opp_spec,
                 deals=held_out_deals,
                 num_workers=cfg.eval_workers,
@@ -243,6 +248,11 @@ def _open_or_create_layout(cfg: FullDataConfig, *, catalog: HumanDeckCatalog, pa
         "runs_dir": str(cfg.runs_dir),
         "decks_path": str(cfg.decks_path),
         "init_checkpoint": None if cfg.init_checkpoint is None else str(cfg.init_checkpoint),
+        "belief_cond": {
+            "checkpoint": None if cfg.belief_cond.checkpoint is None else str(cfg.belief_cond.checkpoint),
+            "prior_path": None if cfg.belief_cond.prior_path is None else str(cfg.belief_cond.prior_path),
+            "top_k": cfg.belief_cond.top_k,
+        },
         "train_decks": int(catalog.train_decks.shape[0]),
         "held_out_decks": int(catalog.held_out_decks.shape[0]),
         "unique_cards": len(catalog.card_names),
@@ -276,7 +286,18 @@ def _init_training_state(
         )
         return done + 1
     if cfg.init_checkpoint is not None:
-        agent.load_state_dict(load_policy(cfg.init_checkpoint)[0].state_dict())
+        src_agent, _ = load_policy(cfg.init_checkpoint)
+        if src_agent.policy_spec.belief_top_k == 0 and agent.policy_spec.belief_top_k > 0:
+            incompatible = agent.load_state_dict(src_agent.state_dict(), strict=False)
+            bad_missing = [k for k in incompatible.missing_keys if not k.startswith("belief_encoder.")]
+            if incompatible.unexpected_keys or bad_missing:
+                msg = (
+                    f"incompatible init checkpoint {cfg.init_checkpoint}: "
+                    f"missing={bad_missing}, unexpected={list(incompatible.unexpected_keys)}"
+                )
+                raise RuntimeError(msg)
+        else:
+            agent.load_state_dict(src_agent.state_dict())
         if ema_weights is not None:
             ema_weights.sync_from(agent)
     return 1
@@ -323,6 +344,7 @@ def _open_collector_for_session(
                     curriculum_pools=curriculum_pools,
                     curriculum_blend_updates=cfg.curriculum_blend_updates,
                     start_update=start_update,
+                    belief_cond=cfg.belief_cond,
                 )
             )
         ).collect
@@ -344,6 +366,7 @@ def _open_collector_for_session(
                 curriculum_pools=curriculum_pools,
                 curriculum_blend_updates=cfg.curriculum_blend_updates,
                 start_update=start_update,
+                belief_cond=cfg.belief_cond,
             ),
             catalog=catalog,
             obs_space=obs_space,
@@ -414,6 +437,7 @@ def _make_update_callback(
 
 
 def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
+    cfg.belief_cond.validate()
     _validate_eval_opponents(cfg)
     torch.manual_seed(cfg.seed)
     catalog = load_human_deck_catalog(cfg.decks_path)
@@ -435,6 +459,7 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         backbone=cfg.backbone,
+        belief_top_k=cfg.belief_cond.top_k,
         bucketed_shapes=True,
         live_tokens=use_live_tokens,
     )
@@ -561,6 +586,7 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
             stream_norm=cfg.stream_norm,
             focus_film=cfg.focus_film,
             backbone=cfg.backbone,
+            belief_top_k=cfg.belief_cond.top_k,
             decks_path=cfg.decks_path,
             learn_device=cfg.learn_device,
             seed=cfg.seed + 50_000,

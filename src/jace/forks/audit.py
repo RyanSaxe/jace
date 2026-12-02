@@ -400,6 +400,7 @@ def open_batched_fork_hook(
     stream_norm: bool = False,
     focus_film: bool = False,
     backbone: BackboneKind = "legacy",
+    belief_top_k: int = 0,
     layout: RunLayout | None = None,
 ) -> PrepareAuxFn | None:
     if spec.forks_per_update <= 0:
@@ -419,6 +420,7 @@ def open_batched_fork_hook(
             stream_norm=stream_norm,
             focus_film=focus_film,
             backbone=backbone,
+            belief_top_k=belief_top_k,
             num_workers=spec.fork_workers,
             human_decks_path=decks_path,
         )

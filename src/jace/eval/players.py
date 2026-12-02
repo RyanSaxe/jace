@@ -2,9 +2,8 @@
 
 Every evaluation surface resolves opponent and model strings through this module instead
 of hardcoding `Literal["heuristic", "random"]` or per-opponent CLI flags. Built-in
-players (`heuristic`, `random`) register at import time; future players (such as
-`jace-heuristic` or search wrappers) register once via `register_player` and immediately
-work across `jace.eval`, `jace.eval.arena`, `jace.train`, and `jace.studio`.
+players (`heuristic`, `random`) register at import time; checkpoints, ensembles, and
+`BeliefPolicySpec` belief-conditioned checkpoints open through `open_player`.
 
 Unknown player names and missing checkpoint paths fail fast with `FileNotFoundError` or
 `ValueError` rather than falling back to a default bot.
@@ -15,11 +14,13 @@ from __future__ import annotations
 import random
 import re
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import managym
 
+from jace.collect.belief import BeliefConditioningSpec, build_frozen_belief_tracker
 from jace.eval.deals import EnsemblePolicyPlayer, PolicyPlayer
 from jace.policy import load_policy
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
 __all__ = (
+    "BeliefPolicySpec",
     "PlayerFactory",
     "PlayerHandle",
     "PlayerSpec",
@@ -39,7 +41,14 @@ __all__ = (
     "unregister_player",
 )
 
-type PlayerSpec = str | Path | tuple[Path, ...]
+
+@dataclass(frozen=True, slots=True)
+class BeliefPolicySpec:
+    checkpoint: Path
+    belief_cond: BeliefConditioningSpec
+
+
+type PlayerSpec = str | Path | tuple[Path, ...] | BeliefPolicySpec
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
@@ -179,6 +188,9 @@ class _PolicyPlayerHandle:
     def needs_decision_memory(self) -> bool:
         return self._player.needs_decision_memory
 
+    def reset_game(self) -> None:
+        self._player.reset_game()
+
     def select_action(self, obs: managym.Observation, *, env: managym.Env | None = None) -> int:
         _ = env
         return self._player(obs)
@@ -283,9 +295,28 @@ def resolve_player_spec(spec: str, *, runs_dir: Path | None = None) -> PlayerSpe
 
 
 @contextmanager
-def _open_checkpoint(path: Path, *, seed: int, deterministic: bool) -> Generator[PlayerHandle]:
+def _open_checkpoint(
+    path: Path,
+    *,
+    seed: int,
+    deterministic: bool,
+    belief_cond: BeliefConditioningSpec | None = None,
+) -> Generator[PlayerHandle]:
     policy, obs_spec = load_policy(path, bucketed_shapes=True)
-    with PolicyPlayer(policy.eval(), obs_spec, seed=seed, deterministic=deterministic) as player:
+    tracker = (
+        build_frozen_belief_tracker(
+            belief_cond,
+            num_envs=1,
+            obs_spec=obs_spec,
+            device="cpu",
+            definition_rows=policy.lookup_tables().definition_rows,
+        )
+        if belief_cond is not None and belief_cond.enabled
+        else None
+    )
+    with PolicyPlayer(
+        policy.eval(), obs_spec, seed=seed, deterministic=deterministic, belief_tracker=tracker
+    ) as player:
         yield _PolicyPlayerHandle(player, label=path.stem)
 
 
@@ -314,4 +345,8 @@ def open_player(
         return factory(seed=seed, deterministic=deterministic)
     if isinstance(resolved, tuple):
         return _open_ensemble(resolved, seed=seed, deterministic=deterministic)
+    if isinstance(resolved, BeliefPolicySpec):
+        return _open_checkpoint(
+            resolved.checkpoint, seed=seed, deterministic=deterministic, belief_cond=resolved.belief_cond
+        )
     return _open_checkpoint(resolved, seed=seed, deterministic=deterministic)

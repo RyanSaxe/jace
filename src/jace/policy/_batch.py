@@ -120,6 +120,8 @@ class PreparedBatch[A]:
     programs: CatalogPrograms[A] | None = None
     live_index: A | None = None
     live_offsets: A | None = None
+    belief_card_rows: A | None = None
+    belief_probs: A | None = None
     guard: Callable[[object], None] | None = None
 
 
@@ -247,5 +249,7 @@ def move_to_device(batch: PreparedBatch[Array], device: torch.device) -> Prepare
         programs=None if batch.programs is None else _move_programs(batch.programs, device),
         live_index=None if batch.live_index is None else _to_dev(batch.live_index, device),
         live_offsets=None if batch.live_offsets is None else _to_dev(batch.live_offsets, device),
+        belief_card_rows=None if batch.belief_card_rows is None else _to_dev(batch.belief_card_rows, device),
+        belief_probs=None if batch.belief_probs is None else _to_dev(batch.belief_probs, device),
         guard=batch.guard,
     )

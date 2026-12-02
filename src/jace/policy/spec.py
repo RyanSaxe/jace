@@ -377,8 +377,14 @@ class PolicySpec:
     stream_norm: bool = False
     definition_names: bool = False
     backbone: BackboneKind = "legacy"
+    belief_top_k: int = 0
     value_kind: ValueKind = "categorical_wdl"
     value_aggregation: ValueAggregation = "masked_mean"
+
+    def __post_init__(self) -> None:
+        if self.belief_top_k < 0:
+            msg = f"belief_top_k must be non-negative, got {self.belief_top_k}"
+            raise ValueError(msg)
 
     @property
     def effective_feedforward_dim(self) -> int:
@@ -398,6 +404,7 @@ class PolicySpec:
             "stream_norm": self.stream_norm,
             "definition_names": self.definition_names,
             "backbone": self.backbone,
+            "belief_top_k": self.belief_top_k,
             "attention_layers": self.attention_layers,
             "hidden_dim": self.hidden_dim,
             "num_attention_heads": self.num_attention_heads,
@@ -421,6 +428,7 @@ class PolicySpec:
             stream_norm=bool(raw.get("stream_norm", False)),
             definition_names=bool(raw.get("definition_names", True)),
             backbone=_parse_backbone(raw.get("backbone", "legacy")),
+            belief_top_k=_int_field(raw, "belief_top_k", default=0),
         )
 
 

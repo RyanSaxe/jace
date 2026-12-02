@@ -7,22 +7,30 @@ inference players. When `games_path` is provided, every completed game is writte
 `managym`'s native `ScalarCapture` so it opens directly in `uv run managym academy replay`.
 """
 
+from __future__ import annotations
+
 import logging
 import math
 import random
-from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Literal, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, Self, runtime_checkable
 
 import managym
 import torch
-from managym.disclosure import DecklistDisclosure
 from managym.recording import ScalarCapture
 
 from jace.collect.decks import HumanDeckCatalog, elemental_decks, sample_human_decks
 from jace.policy import ObservationSpec, PolicyNet, PolicyScope, encode_observations, evaluate_observation
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+    import numpy as np
+    from managym.disclosure import DecklistDisclosure
+
+    from jace.rl.rollout import BeliefTracker
 
 __all__ = (
     "Deal",
@@ -130,11 +138,14 @@ class PolicyPlayer:
         *,
         seed: int = 0,
         deterministic: bool = False,
+        belief_tracker: BeliefTracker | None = None,
     ) -> None:
         self._agent = agent
         self._obs_space = obs_space
         self._rng = random.Random(seed)
         self._deterministic = deterministic
+        self._belief_tracker = belief_tracker
+        self._last_belief: tuple[np.ndarray | None, np.ndarray | None] = (None, None)
         self._scope: PolicyScope | None = None
 
     def __enter__(self) -> Self:
@@ -152,11 +163,32 @@ class PolicyPlayer:
     def needs_decision_memory(self) -> bool:
         return self._obs_space.max_decision_records > 0
 
+    def reset_game(self) -> None:
+        self._last_belief = (None, None)
+        if self._belief_tracker is not None:
+            self._belief_tracker.reset_envs((0,))
+
+    def _predict_belief(self, obs: managym.Observation) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if self._belief_tracker is None:
+            return None, None
+        count = len(obs.action_space.actions)
+        space = replace(self._obs_space, max_actions=count) if count > self._obs_space.max_actions else self._obs_space
+        batch = encode_observations([obs], space)
+        self._last_belief = self._belief_tracker.predict_batch(batch, env_indices=(0,), acting_seats=(0,))
+        return self._last_belief
+
     def evaluate(self, obs: managym.Observation) -> tuple[int, tuple[float, ...], float]:
         if self._scope is None:
             msg = "PolicyPlayer must be entered as a context manager before evaluation"
             raise RuntimeError(msg)
-        probs, value = evaluate_observation(self._scope, obs, obs_spec=self._obs_space)
+        b_rows, b_probs = self._predict_belief(obs)
+        probs, value = evaluate_observation(
+            self._scope,
+            obs,
+            obs_spec=self._obs_space,
+            belief_card_rows=b_rows,
+            belief_probs=b_probs,
+        )
         if self._deterministic:
             action = max(range(len(probs)), key=probs.__getitem__)
         else:
@@ -170,8 +202,11 @@ class PolicyPlayer:
         count = len(obs.action_space.actions)
         space = replace(self._obs_space, max_actions=count) if count > self._obs_space.max_actions else self._obs_space
         batch = encode_observations([obs], space)
+        b_rows, b_probs = self._last_belief
         with torch.no_grad():
-            _, value_out = self._scope.net.forward_distribution(self._scope.prepare(batch))
+            _, value_out = self._scope.net.forward_distribution(
+                self._scope.prepare(batch, belief_card_rows=b_rows, belief_probs=b_probs)
+            )
         if value_out.shape[-1] != _WDL_CLASSES:
             return None
         row = torch.softmax(value_out, dim=-1)[0].cpu().tolist()
@@ -351,6 +386,13 @@ def _choose_action(player: Playable, obs: managym.Observation, *, env: managym.E
     return int(player(obs))
 
 
+def _reset_players(*players: Playable) -> None:
+    for player in players:
+        reset_fn = getattr(player, "reset_game", None)
+        if callable(reset_fn):
+            reset_fn()
+
+
 def _play_leg(
     deal: Deal,
     *,
@@ -379,6 +421,7 @@ def _play_leg(
     turns = 0
     winner: int | None = None
     try:
+        _reset_players(seat0, seat1)
         obs, _ = capture.reset(env, setup) if capture is not None else env.reset(setup)
         terminal = False
         truncated = False

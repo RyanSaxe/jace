@@ -35,6 +35,7 @@ def build_agent(
     stream_norm: bool = False,
     focus_film: bool = False,
     backbone: BackboneKind = "legacy",
+    belief_top_k: int = 0,
     bucketed_shapes: bool = True,
     live_tokens: bool = False,
 ) -> tuple[PolicyNet, ObservationSpec]:
@@ -47,6 +48,7 @@ def build_agent(
         focus_film=focus_film,
         stream_norm=stream_norm,
         backbone=backbone,
+        belief_top_k=belief_top_k,
     )
     return PolicyNet(obs_spec, policy_spec, bucketed_shapes=bucketed_shapes, live_tokens=live_tokens), obs_spec
 

@@ -10,7 +10,7 @@ concurrent processes never interleave JSONL records.
 from __future__ import annotations
 
 import multiprocessing as mp
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from queue import Empty
 from typing import TYPE_CHECKING, Self
 
@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from jace.collect.agent import build_agent
+from jace.collect.belief import BeliefConditioningSpec, FrozenBeliefTracker, build_frozen_belief_tracker
 from jace.collect.decks import (
     DeckSource,
     HumanDeckCatalog,
@@ -100,6 +101,7 @@ class WorkerPoolConfig:
     curriculum_pools: tuple[tuple[int, int, frozenset[str]], ...] = ()
     curriculum_blend_updates: int = 10
     start_update: int = 1
+    belief_cond: BeliefConditioningSpec = field(default_factory=BeliefConditioningSpec)
 
 
 def _build_worker_agent(cfg: WorkerPoolConfig) -> tuple[PolicyNet, ObservationSpec]:
@@ -109,6 +111,7 @@ def _build_worker_agent(cfg: WorkerPoolConfig) -> tuple[PolicyNet, ObservationSp
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         backbone=cfg.backbone,
+        belief_top_k=cfg.belief_cond.top_k,
         bucketed_shapes=True,
         live_tokens=False,
     )
@@ -149,6 +152,7 @@ def _open_worker_collector(
     rank: int,
     games_path: Path | None,
     record_fraction: float,
+    belief_tracker: FrozenBeliefTracker | None,
 ) -> RolloutCollector:
     return RolloutCollector(
         obs_space,
@@ -163,6 +167,7 @@ def _open_worker_collector(
             label=f"worker {rank}",
         ),
         deck_source=deck_source,
+        belief_tracker=belief_tracker,
     )
 
 
@@ -195,6 +200,13 @@ def _run_worker_loop(
     )
     agent, obs_space = _build_worker_agent(cfg)
     opponent = _build_worker_agent(cfg)[0] if cfg.enable_snapshots else None
+    belief_tracker = build_frozen_belief_tracker(
+        cfg.belief_cond,
+        num_envs=cfg.envs_per_worker,
+        obs_spec=obs_space,
+        device="cpu",
+        definition_rows=agent.lookup_tables().definition_rows,
+    )
     rng = np.random.default_rng(worker_seed + 500)
     # Only rank 0 writes Academy training replays so processes never interleave JSONL lines.
     games_path = cfg.games_path if rank == 0 else None
@@ -207,6 +219,7 @@ def _run_worker_loop(
         rank=rank,
         games_path=games_path,
         record_fraction=record_fraction,
+        belief_tracker=belief_tracker,
     )
     res_queue.put(_WorkerReady(rank))
     try:
@@ -229,6 +242,7 @@ def _run_worker_loop(
                     rank=rank,
                     games_path=games_path,
                     record_fraction=record_fraction,
+                    belief_tracker=belief_tracker,
                 )
             agent.load_state_dict(agent_weights)
             agent.clear_cache()
@@ -251,6 +265,7 @@ def _run_worker_loop(
                     cfg=snap_cfg,
                     steps_per_env=cfg.steps_per_env,
                     rng=rng,
+                    belief_tracker=belief_tracker,
                 )
             else:
                 batch = collector.collect(agent, steps_per_env=cfg.steps_per_env)

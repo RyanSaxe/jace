@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from jace.collect.agent import build_agent
+from jace.collect.belief import BeliefConditioningSpec, add_belief_cond_cli_args
 from jace.collect.local import add_full_data_rl_args
 from jace.eval.players import parse_opponent_specs
 from jace.forks.audit import BatchedForkSpec, add_fork_cli_args
@@ -134,6 +135,7 @@ class FullDataConfig:
     preflight: bool = False
     fork: BatchedForkSpec = field(default_factory=BatchedForkSpec)
     belief_stream: BeliefStreamSpec = field(default_factory=BeliefStreamSpec)
+    belief_cond: BeliefConditioningSpec = field(default_factory=BeliefConditioningSpec)
     seed: int = 1
 
 
@@ -214,6 +216,7 @@ def _verify_checkpoint_roundtrip(session: TrainingSession, *, cfg: FullDataConfi
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         backbone=cfg.backbone,
+        belief_top_k=cfg.belief_cond.top_k,
         bucketed_shapes=True,
         live_tokens=use_live_tokens,
     )
@@ -379,10 +382,12 @@ def parse_full_data_args(argv: Sequence[str] | None) -> FullDataConfig:
     parser.add_argument("--preflight", action="store_true", default=False)
     add_fork_cli_args(parser)
     add_belief_stream_cli_args(parser)
+    add_belief_cond_cli_args(parser)
     parser.add_argument("--seed", type=int, default=1)
     ns = parser.parse_args(argv)
     fork_spec = BatchedForkSpec.from_namespace(ns)
     belief_spec = BeliefStreamSpec.from_namespace(ns)
+    belief_cond = BeliefConditioningSpec.from_namespace(ns)
     raw = {key: val for key, val in vars(ns).items() if not key.startswith(("fork", "belief_"))}
     raw["eval_opponents"] = parse_opponent_specs(raw["eval_opponents"])
-    return FullDataConfig(**raw, fork=fork_spec, belief_stream=belief_spec)
+    return FullDataConfig(**raw, fork=fork_spec, belief_stream=belief_spec, belief_cond=belief_cond)

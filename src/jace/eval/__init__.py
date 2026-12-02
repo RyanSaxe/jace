@@ -39,6 +39,7 @@ from jace.eval.parallel import (
     summarize_paired_deals,
 )
 from jace.eval.players import (
+    BeliefPolicySpec,
     PlayerFactory,
     PlayerHandle,
     PlayerSpec,
@@ -54,6 +55,7 @@ from jace.eval.players import (
 __all__ = (
     "AdaptiveEvalConfig",
     "AdaptiveEvalResult",
+    "BeliefPolicySpec",
     "Deal",
     "DecisionShift",
     "DiffSummary",

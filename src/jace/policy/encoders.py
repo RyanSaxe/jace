@@ -1,8 +1,9 @@
 """Neural sub-encoders for Jace's v11 gameplay policy.
 
 Reuses `jace.cards.packed_gru` for all packed-sequence GRU reductions (card
-programs, fact program sequences, and shared continuous-effect details) with
-zero `manabot` imports.
+programs, fact program sequences, and shared continuous-effect details) and
+provides `BeliefCardEncoder` for zero-gated top-K opponent card belief
+conditioning with zero `manabot` imports.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from jace.policy.prepare import EffectRoutes, FactRoutes, PreparedBatch
 
 __all__ = (
+    "BeliefCardEncoder",
     "ContinuationEncoder",
     "FactEncoder",
     "KnowledgeEncoder",
@@ -318,6 +320,60 @@ class NameCandidateEncoder(nn.Module):
             return programs
         masked = torch.where(self._public_mask[:, None], self.embedding.weight, 0).to(dtype=programs.dtype)
         return programs.index_add(0, self.program_rows, masked)
+
+
+class BeliefCardEncoder(nn.Module):
+    """Encodes detached top-K opponent card beliefs into a zero-gated trunk residual.
+
+    Reuses `KnowledgeEncoder`'s card-program definitions table for top-K predicted
+    opponent cards, combines them with projected `(hand_prob, deck_share)` scalars,
+    pools hand-weighted and deck-weighted summaries, and projects through a
+    zero-initialized gate so untrained weights preserve baseline outputs bit-for-bit.
+    """
+
+    def __init__(self, hidden_dim: int, *, top_k: int) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.top_k = top_k
+        self.prob_proj = nn.Sequential(
+            layer_init(nn.Linear(2, hidden_dim)),
+            nn.SiLU(),
+            layer_init(nn.Linear(hidden_dim, hidden_dim)),
+        )
+        self.card_mlp = nn.Sequential(
+            layer_init(nn.Linear(hidden_dim, hidden_dim)),
+            nn.SiLU(),
+            layer_init(nn.Linear(hidden_dim, hidden_dim)),
+        )
+        self.norm = nn.LayerNorm(2 * hidden_dim)
+        self.output_gate = nn.Linear(2 * hidden_dim, hidden_dim, bias=False)
+        nn.init.zeros_(self.output_gate.weight)
+
+    @override
+    def forward(
+        self,
+        definitions: Tensor,
+        *,
+        card_rows: Tensor | None,
+        probs: Tensor | None,
+        batch_size: int,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        if card_rows is None or probs is None:
+            return definitions.new_zeros((batch_size, self.hidden_dim), dtype=dtype)
+        rows = card_rows.to(device=definitions.device, dtype=torch.int64)
+        valid = rows > 0
+        valid_f = valid.unsqueeze(-1).to(dtype=dtype)
+        card_emb = _lookup_definitions(definitions, rows).to(dtype=dtype)
+        probs_t = probs.to(device=definitions.device, dtype=dtype).clamp_min(0.0)
+        tokens = self.card_mlp(card_emb + self.prob_proj(probs_t)) * valid_f
+        w_hand = probs_t[..., 0:1] * valid_f
+        w_deck = probs_t[..., 1:2] * valid_f
+        hand_pool = (tokens * w_hand).sum(dim=1) / w_hand.sum(dim=1).clamp_min(1.0)
+        deck_pool = (tokens * w_deck).sum(dim=1) / w_deck.sum(dim=1).clamp_min(1.0)
+        has_any = valid.any(dim=1, keepdim=True).to(dtype=dtype)
+        pooled = self.norm(torch.cat((hand_pool, deck_pool), dim=-1)) * has_any
+        return self.output_gate(pooled).to(dtype=dtype) * has_any
 
 
 @dataclass(frozen=True, slots=True)

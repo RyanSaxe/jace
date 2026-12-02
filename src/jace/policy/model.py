@@ -17,6 +17,7 @@ from torch import Tensor, nn
 
 from jace.policy.catalog import CatalogPrograms, LookupTables, PackedSchedule, build_fresh_buffers
 from jace.policy.encoders import (
+    BeliefCardEncoder,
     ContinuationEncoder,
     FactEncoder,
     KnowledgeEncoder,
@@ -302,6 +303,9 @@ class PolicyNet(nn.Module):
         self.focus_film: nn.Linear | None = (
             layer_init(nn.Linear(obs_spec.max_focus_objects * d, d, bias=False)) if policy_spec.focus_film else None
         )
+        self.belief_encoder: BeliefCardEncoder | None = (
+            BeliefCardEncoder(d, top_k=policy_spec.belief_top_k) if policy_spec.belief_top_k > 0 else None
+        )
         self._lookup_cache: tuple[tuple[tuple[str, int, int], ...], LookupTables] | None = None
         self._program_cache: Tensor | None = None
         self._cache_versions: tuple[tuple[int, int], ...] = ()
@@ -328,7 +332,13 @@ class PolicyNet(nn.Module):
         return tables
 
     def prepare(
-        self, batch: managym.ObservationBatch, *, inference: bool = False, include_programs: bool = True
+        self,
+        batch: managym.ObservationBatch,
+        *,
+        inference: bool = False,
+        include_programs: bool = True,
+        belief_card_rows: np.ndarray | None = None,
+        belief_probs: np.ndarray | None = None,
     ) -> PreparedBatch[np.ndarray]:
         return prepare_batch(
             batch,
@@ -339,6 +349,8 @@ class PolicyNet(nn.Module):
             inference=inference,
             device_type=self.device.type,
             include_programs=include_programs,
+            belief_card_rows=belief_card_rows,
+            belief_probs=belief_probs,
         )
 
     def encode_full_catalog(self) -> Tensor:
@@ -436,6 +448,15 @@ class PolicyNet(nn.Module):
             present = (rel_cnt.squeeze(-1) > 0).unsqueeze(-1).to(dtype=shared_ctx.dtype)
             shared_ctx = self._stream("context", shared_ctx) * present
         objects = objects + shared_ctx.unsqueeze(1) * obs.validity.unsqueeze(-1)
+        if self.belief_encoder is not None:
+            belief_ctx = self.belief_encoder(
+                definitions,
+                card_rows=obs.belief_card_rows,
+                probs=obs.belief_probs,
+                batch_size=obs.batch,
+                dtype=objects.dtype,
+            )
+            objects = objects + belief_ctx.unsqueeze(1) * obs.validity.unsqueeze(-1)
         return _EmbeddedState(objects, obs.is_agent, obs.validity, shared_ctx, frame_ctx, programs)
 
     def _attend_live(self, obs: PreparedBatch[Tensor], state: _EmbeddedState) -> Tensor:
@@ -555,11 +576,23 @@ class PolicyScope:
         self.net.clear_cache()
 
     @torch.no_grad()
-    def prepare(self, batch: managym.ObservationBatch) -> PreparedBatch[Tensor]:
+    def prepare(
+        self,
+        batch: managym.ObservationBatch,
+        *,
+        belief_card_rows: np.ndarray | None = None,
+        belief_probs: np.ndarray | None = None,
+    ) -> PreparedBatch[Tensor]:
         if self._closed:
             msg = "inference scope is closed"
             raise RuntimeError(msg)
-        host = self.net.prepare(batch, inference=True, include_programs=not self.cache_catalog)
+        host = self.net.prepare(
+            batch,
+            inference=True,
+            include_programs=not self.cache_catalog,
+            belief_card_rows=belief_card_rows,
+            belief_probs=belief_probs,
+        )
         return replace(move_to_device(host, self.device), guard=self._check)
 
     @torch.no_grad()
@@ -574,6 +607,8 @@ def evaluate_observation(
     obs: managym.Observation,
     *,
     obs_spec: ObservationSpec | None = None,
+    belief_card_rows: np.ndarray | None = None,
+    belief_probs: np.ndarray | None = None,
 ) -> tuple[tuple[float, ...], float]:
     count = len(obs.action_space.actions)
     if count <= 0:
@@ -581,6 +616,8 @@ def evaluate_observation(
     base_spec = scope.net.obs_spec if obs_spec is None else obs_spec
     active_spec = replace(base_spec, max_actions=count) if count > base_spec.max_actions else base_spec
     encoded = encode_observations([obs], active_spec)
-    logits, signed_value = scope.net(scope.prepare(encoded))
+    logits, signed_value = scope.net(
+        scope.prepare(encoded, belief_card_rows=belief_card_rows, belief_probs=belief_probs)
+    )
     probs = torch.softmax(logits[0, :count], dim=-1).cpu().tolist()
     return tuple(float(p) for p in probs), float(signed_value[0].item())

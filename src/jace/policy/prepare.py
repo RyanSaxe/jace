@@ -280,7 +280,12 @@ def _prepare_effects(spans: NativeSpans, tables: LookupTables, *, objects: int) 
 
 
 def _referenced_defs(
-    dense: Mapping[str, Array], spans: NativeSpans, *, tables: LookupTables, candidates: Array
+    dense: Mapping[str, Array],
+    spans: NativeSpans,
+    *,
+    tables: LookupTables,
+    candidates: Array,
+    belief_card_rows: Array | None = None,
 ) -> Array:
     refs = [
         dense["semantic_cards"],
@@ -294,7 +299,10 @@ def _referenced_defs(
         spans.tables["facts"].integers[:, _FACT_SRC],
         spans.tables["effects"].integers[:, _EFF_SRC],
     ]
-    unique = np.unique(tables.rows(np.concatenate([arr.reshape(-1) for arr in refs])))
+    rows = tables.rows(np.concatenate([arr.reshape(-1) for arr in refs]))
+    if belief_card_rows is not None and belief_card_rows.size > 0:
+        rows = np.concatenate((rows, belief_card_rows.reshape(-1).astype(np.int64, copy=False)))
+    unique = np.unique(rows)
     return unique[unique > 0]
 
 
@@ -364,6 +372,30 @@ def _prepare_relations(
     )
 
 
+_BELIEF_ROWS_NDIM = 2
+_BELIEF_PROB_CHANNELS = 2
+
+
+def _validate_belief_arrays(
+    belief_card_rows: Array | None, belief_probs: Array | None, *, batch_size: int
+) -> tuple[Array | None, Array | None]:
+    if belief_card_rows is None and belief_probs is None:
+        return None, None
+    if belief_card_rows is None or belief_probs is None:
+        msg = "belief_card_rows and belief_probs must be provided together"
+        raise ValueError(msg)
+    rows = np.asarray(belief_card_rows, dtype=np.int64)
+    probs = np.asarray(belief_probs, dtype=np.float32)
+    if rows.ndim != _BELIEF_ROWS_NDIM or rows.shape[0] != batch_size:
+        msg = f"belief_card_rows must have shape ({batch_size}, K), got {rows.shape}"
+        raise ValueError(msg)
+    if probs.shape != (batch_size, rows.shape[1], _BELIEF_PROB_CHANNELS):
+        expected = (batch_size, rows.shape[1], _BELIEF_PROB_CHANNELS)
+        msg = f"belief_probs must have shape {expected}, got {probs.shape}"
+        raise ValueError(msg)
+    return rows, probs
+
+
 def prepare_batch(
     batch: managym.ObservationBatch,
     tables: LookupTables,
@@ -374,6 +406,8 @@ def prepare_batch(
     inference: bool = False,
     device_type: str = "cpu",
     include_programs: bool = True,
+    belief_card_rows: Array | None = None,
+    belief_probs: Array | None = None,
 ) -> PreparedBatch[Array]:
     spans = extract_spans(batch, spec, bucketed=bucketed_shapes)
     attn_layout, fact_layout, full_catalog = _choose_layouts(
@@ -386,6 +420,7 @@ def prepare_batch(
         [spans.tables[k].mask(spans.capacities[k]).astype(f32) for k in (*_OBJECT_KEYS, "stack")], axis=1
     )
     n_batch, n_objs = batch.batch_size, int(validity.shape[1])
+    b_rows, b_probs = _validate_belief_arrays(belief_card_rows, belief_probs, batch_size=n_batch)
     base = np.arange(n_batch)[:, None] * n_objs
 
     def _obj_feats(key: str) -> Array:
@@ -438,7 +473,11 @@ def prepare_batch(
     lib_w = np.divide(f32(1), lib_pos, out=np.zeros(lib.shape[:-1], dtype=f32), where=lib_pos > 0).astype(f32)
     programs = None
     if include_programs:
-        sel = None if full_catalog else _referenced_defs(dense, spans, tables=tables, candidates=names)
+        sel = (
+            None
+            if full_catalog
+            else _referenced_defs(dense, spans, tables=tables, candidates=names, belief_card_rows=b_rows)
+        )
         programs = tables.programs(sel)
     return PreparedBatch(
         batch=n_batch,
@@ -490,6 +529,8 @@ def prepare_batch(
         programs=programs,
         live_index=live_idx,
         live_offsets=live_off,
+        belief_card_rows=b_rows,
+        belief_probs=b_probs,
     )
 
 

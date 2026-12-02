@@ -10,12 +10,13 @@ coverage as `MultiProcessCollector` without spawning Python worker processes.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Self
 
 import numpy as np
 import torch
 
+from jace.collect.belief import BeliefConditioningSpec, build_frozen_belief_tracker
 from jace.collect.decks import (
     DeckSource,
     HumanDeckCatalog,
@@ -108,6 +109,7 @@ class LocalCollectorConfig:
     curriculum_pools: tuple[tuple[int, int, frozenset[str]], ...] = ()
     curriculum_blend_updates: int = 10
     start_update: int = 1
+    belief_cond: BeliefConditioningSpec = field(default_factory=BeliefConditioningSpec)
 
 
 class LocalShardedCollector:
@@ -137,6 +139,13 @@ class LocalShardedCollector:
             else None
         )
         self._opponent = copy.deepcopy(template_agent).to(self._device).eval() if cfg.enable_snapshots else None
+        self._belief_tracker = build_frozen_belief_tracker(
+            cfg.belief_cond,
+            num_envs=cfg.num_envs,
+            obs_spec=obs_space,
+            device=self._device,
+            definition_rows=template_agent.lookup_tables().definition_rows,
+        )
         self._deck_source = self._build_deck_source(cfg.start_update)
         self._collector: RolloutCollector | None = self._open_self_collector(cfg.start_update)
         self._closed = False
@@ -182,6 +191,7 @@ class LocalShardedCollector:
                 label="local collector",
             ),
             deck_source=self._deck_source,
+            belief_tracker=self._belief_tracker,
         )
 
     def _collect_snapshot(self, agent: PolicyNet, *, entry: SnapshotEntry, update_idx: int) -> RolloutBatch:
@@ -207,6 +217,7 @@ class LocalShardedCollector:
             cfg=snap_cfg,
             steps_per_env=self._cfg.steps_per_env,
             rng=self._rng,
+            belief_tracker=self._belief_tracker,
         )
 
     def collect(

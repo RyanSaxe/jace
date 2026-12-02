@@ -3,8 +3,9 @@
 Replaces upstream `manabot` rollout collection, `UniformDecks`, and `GameErrorPolicy`
 with a compact, strictly layered collector built on `managym.recording.RecordedVectorEnv`
 and `jace.policy.PolicyNet`. Supports native multi-threaded Rust stepping, rotating
-deck rosters, cross-balanced frozen-snapshot opponents, slot-level panic and capacity
-isolation, and native `managym.ObservationBatch` gathering for zero-copy IPC.
+deck rosters, cross-balanced frozen-snapshot opponents, optional per-env `BeliefTracker`
+conditioning, slot-level panic and capacity isolation, and native `managym.ObservationBatch`
+gathering for zero-copy IPC.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import logging
 from collections import deque
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Protocol, Self
 
 import managym
 import numpy as np
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from jace.rl.pool import PrecisionKind
 
 __all__ = (
+    "BeliefTracker",
     "DeckSource",
     "GameErrorPolicy",
     "RolloutBatch",
@@ -43,6 +45,19 @@ __all__ = (
     "collect_snapshot_rollout",
     "concat_observation_batches",
 )
+
+
+class BeliefTracker(Protocol):
+    def reset_envs(self, env_indices: Sequence[int]) -> None: ...
+
+    def predict_batch(
+        self,
+        obs_batch: managym.ObservationBatch,
+        *,
+        env_indices: Sequence[int],
+        acting_seats: Sequence[int],
+    ) -> tuple[np.ndarray, np.ndarray]: ...
+
 
 _LOGGER = logging.getLogger(__name__)
 _CROSS_BALANCED_STRIDE = 4
@@ -167,6 +182,8 @@ class RolloutBatch:
     outcome_probabilities: np.ndarray
     action_counts: np.ndarray
     behavior_log_probs: np.ndarray
+    belief_card_rows: np.ndarray | None = None
+    belief_probs: np.ndarray | None = None
 
     def behavior_log_prob_matrix(self, indexes: np.ndarray, *, width: int) -> np.ndarray:
         offsets = np.empty(len(self.action_counts) + 1, dtype=np.int64)
@@ -186,6 +203,20 @@ class RolloutBatch:
             raise ValueError(msg)
         if len(parts) == 1:
             return parts[0]
+        has_belief = [part.belief_card_rows is not None and part.belief_probs is not None for part in parts]
+        if any(has_belief) and not all(has_belief):
+            msg = "cannot concatenate RolloutBatches with mismatched belief conditioning presence"
+            raise ValueError(msg)
+        belief_card_rows = (
+            np.concatenate([part.belief_card_rows for part in parts if part.belief_card_rows is not None], axis=0)
+            if all(has_belief)
+            else None
+        )
+        belief_probs = (
+            np.concatenate([part.belief_probs for part in parts if part.belief_probs is not None], axis=0)
+            if all(has_belief)
+            else None
+        )
         return cls(
             observations=concat_observation_batches([part.observations for part in parts]),
             actions=np.concatenate([part.actions for part in parts], axis=0),
@@ -195,6 +226,8 @@ class RolloutBatch:
             outcome_probabilities=np.concatenate([part.outcome_probabilities for part in parts], axis=0),
             action_counts=np.concatenate([part.action_counts for part in parts], axis=0),
             behavior_log_probs=np.concatenate([part.behavior_log_probs for part in parts], axis=0),
+            belief_card_rows=belief_card_rows,
+            belief_probs=belief_probs,
         )
 
 
@@ -218,6 +251,8 @@ class _StepRecord:
     value: float
     outcome_probs: np.ndarray
     log_probs: np.ndarray
+    belief_card_rows: np.ndarray | None = None
+    belief_probs: np.ndarray | None = None
     reward: float = 0.0
     done: bool = False
 
@@ -245,8 +280,10 @@ def _sample_policy(
     *,
     rng: torch.Generator,
     precision: PrecisionKind,
+    belief_card_rows: np.ndarray | None = None,
+    belief_probs: np.ndarray | None = None,
 ) -> tuple[list[int], list[float], np.ndarray, list[np.ndarray]]:
-    prepared = scope.prepare(obs_batch)
+    prepared = scope.prepare(obs_batch, belief_card_rows=belief_card_rows, belief_probs=belief_probs)
     with _autocast(precision, scope.device):
         logits, wdl_logits = scope.net.forward_distribution(prepared)
     logits_f = logits.float()
@@ -291,6 +328,15 @@ def _build_rollout_batch(streams: list[list[_StepRecord]]) -> RolloutBatch:
     outcome_probs = np.stack([rec.outcome_probs for rec in flat], axis=0).reshape(n_rows, 1, 3)
     action_counts = np.fromiter((len(rec.log_probs) for rec in flat), dtype=np.int32, count=n_rows)
     behavior_log_probs = np.concatenate([rec.log_probs for rec in flat], axis=0).astype(np.float32, copy=False)
+    has_belief = flat[0].belief_card_rows is not None and flat[0].belief_probs is not None
+    belief_card_rows = (
+        np.stack([rec.belief_card_rows for rec in flat if rec.belief_card_rows is not None], axis=0)
+        if has_belief
+        else None
+    )
+    belief_probs = (
+        np.stack([rec.belief_probs for rec in flat if rec.belief_probs is not None], axis=0) if has_belief else None
+    )
     return RolloutBatch(
         observations=obs_batch,
         actions=actions,
@@ -300,6 +346,8 @@ def _build_rollout_batch(streams: list[list[_StepRecord]]) -> RolloutBatch:
         outcome_probabilities=outcome_probs,
         action_counts=action_counts,
         behavior_log_probs=behavior_log_probs,
+        belief_card_rows=belief_card_rows,
+        belief_probs=belief_probs,
     )
 
 
@@ -330,6 +378,7 @@ class RolloutCollector:
         deck_source: DeckSource | None = None,
         match_setups: Sequence[managym.GameSetup] | None = None,
         learner_seats: Sequence[int] | None = None,
+        belief_tracker: BeliefTracker | None = None,
     ) -> None:
         if (deck_source is None) == (match_setups is None):
             msg = "RolloutCollector requires exactly one of deck_source or match_setups"
@@ -338,6 +387,7 @@ class RolloutCollector:
         self._cfg = cfg
         self._device = torch.device(cfg.collect_device)
         self._tracker = _GameErrorTracker(cfg.error_policy, label=cfg.label)
+        self._belief_tracker = belief_tracker
         self._rng = torch.Generator(device=self._device)
         self._rng.manual_seed(cfg.seed)
         self._state: dict[str, np.ndarray] = {
@@ -360,6 +410,8 @@ class RolloutCollector:
             self._env.reset_all_into_buffers(deck_source.representative_setup())
         elif match_setups is not None:
             self._env.reset_each_into_buffers(list(match_setups))
+        if self._belief_tracker is not None:
+            self._belief_tracker.reset_envs(range(cfg.num_envs))
         self._needs_refill: set[int] = set()
         self._closed = False
 
@@ -369,6 +421,22 @@ class RolloutCollector:
             return
         self._env.load_slots_into_buffers([managym.SlotLoad.fresh(row) for row in refill])
         self._needs_refill.difference_update(refill)
+        if self._belief_tracker is not None:
+            self._belief_tracker.reset_envs(refill)
+
+    def _predict_beliefs(
+        self,
+        obs_batch: managym.ObservationBatch,
+        *,
+        rows: list[int],
+        acting: list[int],
+        enabled: bool,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if not enabled or self._belief_tracker is None:
+            return None, None
+        return self._belief_tracker.predict_batch(
+            obs_batch, env_indices=rows, acting_seats=[acting[row] for row in rows]
+        )
 
     def _route_actions(
         self,
@@ -382,26 +450,68 @@ class RolloutCollector:
     ) -> list[int]:
         actions = [0] * self._cfg.num_envs
         if opponent_scope is None or self._learner_seats is None:
-            learner_rows = active_rows
-            opp_rows: list[int] = []
+            learner_rows, opp_rows = active_rows, []
         else:
             learner_rows = [row for row in active_rows if acting[row] == self._learner_seats[row]]
             opp_rows = [row for row in active_rows if acting[row] != self._learner_seats[row]]
         if learner_rows:
             obs_batch = _gather_active_batch(all_rows, learner_rows)
+            b_rows, b_probs = self._predict_beliefs(obs_batch, rows=learner_rows, acting=acting, enabled=True)
             acts, vals, wdls, logs = _sample_policy(
-                learner_scope, obs_batch, rng=self._rng, precision=self._cfg.precision
+                learner_scope,
+                obs_batch,
+                rng=self._rng,
+                precision=self._cfg.precision,
+                belief_card_rows=b_rows,
+                belief_probs=b_probs,
             )
             for idx, row in enumerate(learner_rows):
                 actions[row] = acts[idx]
-                seat = acting[row]
-                current_game[row][seat].append(_StepRecord(all_rows[row], acts[idx], vals[idx], wdls[idx], logs[idx]))
+                current_game[row][acting[row]].append(
+                    _StepRecord(
+                        all_rows[row],
+                        acts[idx],
+                        vals[idx],
+                        wdls[idx],
+                        logs[idx],
+                        belief_card_rows=None if b_rows is None else b_rows[idx].copy(),
+                        belief_probs=None if b_probs is None else b_probs[idx].copy(),
+                    )
+                )
         if opp_rows and opponent_scope is not None:
             opp_batch = _gather_active_batch(all_rows, opp_rows)
-            opp_acts, _, _, _ = _sample_policy(opponent_scope, opp_batch, rng=self._rng, precision=self._cfg.precision)
+            opp_b_rows, opp_b_probs = self._predict_beliefs(
+                opp_batch, rows=opp_rows, acting=acting, enabled=opponent_scope.net.policy_spec.belief_top_k > 0
+            )
+            opp_acts, _, _, _ = _sample_policy(
+                opponent_scope,
+                opp_batch,
+                rng=self._rng,
+                precision=self._cfg.precision,
+                belief_card_rows=opp_b_rows,
+                belief_probs=opp_b_probs,
+            )
             for idx, row in enumerate(opp_rows):
                 actions[row] = opp_acts[idx]
         return actions
+
+    def _commit_terminal_row(
+        self,
+        row: int,
+        *,
+        info: dict[str, object],
+        current_game: list[list[list[_StepRecord]]],
+        committed: list[list[_StepRecord]],
+    ) -> None:
+        raw_winner = info.get("winner_index")
+        winner = int(raw_winner) if isinstance(raw_winner, (int, float)) else None
+        for seat in (0, 1):
+            seat_rows = current_game[row][seat]
+            if seat_rows:
+                seat_rows[-1].reward = _seat_reward(winner, seat)
+                seat_rows[-1].done = True
+                committed[2 * row + seat].extend(seat_rows)
+                seat_rows.clear()
 
     def _settle_active(
         self,
@@ -419,6 +529,7 @@ class RolloutCollector:
         terminated = self._state["terminated"]
         truncated = self._state["truncated"]
         max_acts = self._cfg.error_policy.max_game_actions
+        reset_rows: list[int] = []
         for row in active_rows:
             game_steps[row] += 1
             info = infos[row] if row < len(infos) else {}
@@ -428,6 +539,7 @@ class RolloutCollector:
                 current_game[row][1].clear()
                 game_steps[row] = 0
                 self._needs_refill.add(row)
+                reset_rows.append(row)
                 self._tracker.record(
                     failed=True,
                     seed=seeds[row],
@@ -435,20 +547,15 @@ class RolloutCollector:
                     error=str(info.get("game_error", err_kind)),
                 )
             elif terminated[row]:
-                raw_winner = info.get("winner_index")
-                winner = int(raw_winner) if raw_winner is not None else None
-                for seat in (0, 1):
-                    seat_rows = current_game[row][seat]
-                    if seat_rows:
-                        seat_rows[-1].reward = _seat_reward(winner, seat)
-                        seat_rows[-1].done = True
-                        committed[2 * row + seat].extend(seat_rows)
-                        seat_rows.clear()
+                self._commit_terminal_row(row, info=info, current_game=current_game, committed=committed)
                 game_decisions[row] += game_steps[row]
                 game_steps[row] = 0
                 self._needs_refill.add(row)
+                reset_rows.append(row)
                 self._tracker.record(failed=False)
                 completed[row] = game_decisions[row] >= steps_per_env
+        if reset_rows and self._belief_tracker is not None:
+            self._belief_tracker.reset_envs(reset_rows)
 
     def _active_rows(self, completed: list[bool], acting: list[int]) -> list[int]:
         active_rows: list[int] = []
@@ -545,6 +652,7 @@ def collect_snapshot_rollout(
     cfg: RolloutCollectorConfig,
     steps_per_env: int,
     rng: np.random.Generator,
+    belief_tracker: BeliefTracker | None = None,
 ) -> RolloutBatch:
     players = deck_source.players()
     hero = players[int(rng.integers(0, len(players)))]
@@ -552,5 +660,7 @@ def collect_snapshot_rollout(
     setups, learner_seats = _cross_balanced_setups(
         hero, villain, num_envs=cfg.num_envs, disclosure=deck_source.disclosure()
     )
-    with RolloutCollector(obs_spec, cfg, match_setups=setups, learner_seats=learner_seats) as collector:
+    with RolloutCollector(
+        obs_spec, cfg, match_setups=setups, learner_seats=learner_seats, belief_tracker=belief_tracker
+    ) as collector:
         return collector.collect(agent, steps_per_env=steps_per_env, opponent=opponent)

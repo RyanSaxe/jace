@@ -185,6 +185,11 @@ class _TimedPlayerHandle:
         self.decisions = 0
         self.elapsed_ms = 0.0
 
+    def reset_game(self) -> None:
+        reset_fn = getattr(self._inner, "reset_game", None)
+        if callable(reset_fn):
+            reset_fn()
+
     def select_action(self, obs: managym.Observation, *, env: managym.Env | None = None) -> int:
         start = time.perf_counter()
         action = self._inner.select_action(obs, env=env)

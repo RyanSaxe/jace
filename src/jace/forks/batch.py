@@ -125,8 +125,8 @@ class ActiveBranch:
     sampled_obs: list[tuple[managym.ObservationBatch, int]] | None = None
 
 
-def _init_batch_worker(init_spec: tuple[int, int, Path | None, bool, bool, BackboneKind]) -> None:
-    hidden_dim, attention_layers, human_decks_path, stream_norm, focus_film, backbone = init_spec
+def _init_batch_worker(init_spec: tuple[int, int, Path | None, bool, bool, BackboneKind, int]) -> None:
+    hidden_dim, attention_layers, human_decks_path, stream_norm, focus_film, backbone, belief_top_k = init_spec
     torch.set_num_threads(1)
     agent, obs_space = build_agent(
         hidden_dim=hidden_dim,
@@ -134,6 +134,7 @@ def _init_batch_worker(init_spec: tuple[int, int, Path | None, bool, bool, Backb
         stream_norm=stream_norm,
         focus_film=focus_film,
         backbone=backbone,
+        belief_top_k=belief_top_k,
         bucketed_shapes=True,
         live_tokens=False,
     )
@@ -487,6 +488,7 @@ class BatchedForkCollectorPool:
     _stream_norm: bool
     _focus_film: bool
     _backbone: BackboneKind
+    _belief_top_k: int
     _num_workers: int
     _human_decks_path: Path | None
     _pool: ProcessPool | None
@@ -499,6 +501,7 @@ class BatchedForkCollectorPool:
         stream_norm: bool = False,
         focus_film: bool = False,
         backbone: BackboneKind = "legacy",
+        belief_top_k: int = 0,
         num_workers: int = 8,
         human_decks_path: Path | None = None,
     ) -> None:
@@ -506,6 +509,7 @@ class BatchedForkCollectorPool:
         self._num_workers = max(1, num_workers)
         self._stream_norm, self._focus_film = stream_norm, focus_film
         self._backbone = backbone
+        self._belief_top_k = belief_top_k
         self._human_decks_path, self._pool = human_decks_path, None
 
     def __enter__(self) -> Self:
@@ -517,6 +521,7 @@ class BatchedForkCollectorPool:
                 self._stream_norm,
                 self._focus_film,
                 self._backbone,
+                self._belief_top_k,
             ),
         )
         self._pool = mp.get_context("spawn").Pool(self._num_workers, initializer=_init_batch_worker, initargs=initargs)
