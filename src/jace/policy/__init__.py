@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from jace.policy.bundle import BUNDLE_FORMAT_VERSION, BundleManifest, InferenceBundle, export_bundle, load_bundle
 from jace.policy.checkpoint import load_policy, save_policy
 from jace.policy.model import ObjectAttentionBlock, PolicyNet, PolicyScope, evaluate_observation
 from jace.policy.prepare import (
@@ -15,6 +16,9 @@ from jace.policy.prepare import (
 from jace.policy.spec import ObservationSpec, PolicySpec
 
 __all__ = (
+    "BUNDLE_FORMAT_VERSION",
+    "BundleManifest",
+    "InferenceBundle",
     "ObjectAttentionBlock",
     "ObservationSpec",
     "PolicyNet",
@@ -23,6 +27,8 @@ __all__ = (
     "PreparedBatch",
     "encode_observations",
     "evaluate_observation",
+    "export_bundle",
+    "load_bundle",
     "load_policy",
     "move_to_device",
     "observation_row_sizes",
