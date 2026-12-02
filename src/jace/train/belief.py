@@ -1,8 +1,8 @@
-"""End-to-end real-game training and evaluation CLI for `FormatPrior`, `BeliefNet`, `V_0`, and Search.
+"""End-to-end real-game training and evaluation CLI for `FormatPrior`, `BeliefNet`, `DeckScorer`, and Search.
 
 Fits `FormatPrior` strictly on training decks, collects real closed-decklist
 gameplay transitions and outcomes on separate training and held-out deck splits,
-trains `BeliefNet` and `MatchupPredictor` (`V_0`) on GPU/CPU with held-out
+trains `BeliefNet` and `DeckScorer` on GPU/CPU with held-out
 calibration metrics, and optionally runs mirrored Arena H2H search sweeps
 comparing raw policy, prior-only search, and trained `BeliefNet` search.
 """
@@ -24,8 +24,8 @@ from torch import Tensor, nn
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
     BeliefNet,
+    DeckScorer,
     FormatPrior,
-    MatchupPredictor,
     belief_loss,
     evaluate_belief_log_loss,
     fit_format_prior,
@@ -48,10 +48,10 @@ __all__ = (
     "BeliefExperimentConfig",
     "build_program_card_encoder",
     "evaluate_belief_metrics",
-    "evaluate_v0_metrics",
+    "evaluate_deck_scorer_metrics",
     "main",
     "run_belief_experiment",
-    "save_v0_checkpoint",
+    "save_deck_scorer_checkpoint",
 )
 
 _CARD_VEC_DIM = 32
@@ -74,8 +74,8 @@ class BeliefExperimentConfig:
     epochs: int = 25
     batch_size: int = 256
     lr: float = 2e-3
-    v0_epochs: int = 30
-    v0_lr: float = 2e-3
+    deck_scorer_epochs: int = 30
+    deck_scorer_lr: float = 2e-3
     device: str = "auto"
     seed: int = 9901
     arena_deals: int = 0
@@ -95,10 +95,10 @@ def build_program_card_encoder(card_names: Sequence[str], *, width: int = _CARD_
     )
 
 
-def save_v0_checkpoint(path: Path, predictor: MatchupPredictor) -> None:
+def save_deck_scorer_checkpoint(path: Path, scorer: DeckScorer) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    emb = predictor.deck_encoder.embedding
-    raw_state = predictor.state_dict()
+    emb = scorer.deck_encoder.embedding
+    raw_state = scorer.state_dict()
     program_state: dict[str, Tensor] | None = None
     if isinstance(emb, CardTable):
         frozen = emb.table.detach().cpu()
@@ -111,7 +111,7 @@ def save_v0_checkpoint(path: Path, predictor: MatchupPredictor) -> None:
             program_state = {k: v.detach().cpu() for k, v in emb.state_dict().items()}
         cleaned = {k: v for k, v in raw_state.items() if not k.startswith("deck_encoder.embedding.")}
         cleaned["deck_encoder.embedding.table"] = frozen
-    payload: dict[str, object] = {"width": predictor.width, "card_table": frozen, "state_dict": cleaned}
+    payload: dict[str, object] = {"width": scorer.width, "card_table": frozen, "state_dict": cleaned}
     if program_state is not None:
         payload["program_encoder_state"] = program_state
     tmp_path = path.with_suffix(f"{path.suffix}.tmp")
@@ -330,7 +330,7 @@ def _roc_auc(probs: Tensor, labels: Tensor) -> float:
     return float(((diff > 0).float() + 0.5 * (diff == 0).float()).mean().item())
 
 
-def evaluate_v0_metrics(probs: Tensor, outcomes: Tensor) -> dict[str, float]:
+def evaluate_deck_scorer_metrics(probs: Tensor, outcomes: Tensor) -> dict[str, float]:
     if outcomes.numel() == 0:
         return {"rows": 0.0, "bce": math.log(2.0), "brier": 0.25, "roc_auc": 0.5}
     p = probs.clamp(_EPS, 1.0 - _EPS)
@@ -344,7 +344,7 @@ def evaluate_v0_metrics(probs: Tensor, outcomes: Tensor) -> dict[str, float]:
     }
 
 
-def _train_v0_model(
+def _train_deck_scorer_model(
     *,
     train_ds: BeliefDataset,
     val_ds: BeliefDataset,
@@ -354,14 +354,14 @@ def _train_v0_model(
     lr: float,
     device: torch.device,
     seed: int,
-) -> tuple[MatchupPredictor, dict[str, object]]:
+) -> tuple[DeckScorer, dict[str, object]]:
     torch.manual_seed(seed)
-    predictor = MatchupPredictor(card_encoder, width=32, layers=2, heads=4, dropout=0.3).to(device)
+    scorer = DeckScorer(card_encoder, width=32, layers=2, heads=4, dropout=0.3).to(device)
     if train_ds.matchup_outcomes.numel() == 0:
-        predictor.cpu().eval()
-        return predictor, {"matchup_val": evaluate_v0_metrics(torch.empty(0), torch.empty(0))}
+        scorer.cpu().eval()
+        return scorer, {"matchup_val": evaluate_deck_scorer_metrics(torch.empty(0), torch.empty(0))}
 
-    optimizer = torch.optim.AdamW(predictor.parameters(), lr=lr, weight_decay=5e-2)
+    optimizer = torch.optim.AdamW(scorer.parameters(), lr=lr, weight_decay=5e-2)
     loss_fn = nn.BCEWithLogitsLoss()
     field_dev = prior.mean_copies.to(device=device, dtype=torch.float32)
     my_tr = train_ds.matchup_my_decks.to(device)
@@ -370,35 +370,35 @@ def _train_v0_model(
     val_my = val_ds.matchup_my_decks.to(device)
     val_opp = val_ds.matchup_opp_decks.to(device)
     best_bce = math.inf
-    best_state = {k: v.detach().cpu().clone() for k, v in predictor.state_dict().items()}
+    best_state = {k: v.detach().cpu().clone() for k, v in scorer.state_dict().items()}
 
     for _ in range(epochs):
-        predictor.train()
+        scorer.train()
         optimizer.zero_grad(set_to_none=True)
-        # Jointly train matchup V_0(D_me, D_opp) and blind field V_0(D_me, P_0).
-        loss_match = loss_fn(predictor(my_tr, opp_tr), y_tr)
-        loss_field = loss_fn(predictor(my_tr, field_dev), y_tr)
+        # Jointly train matchup DeckScorer(D_me, D_opp) and blind field DeckScorer(D_me, P_0).
+        loss_match = loss_fn(scorer(my_tr, opp_tr), y_tr)
+        loss_field = loss_fn(scorer(my_tr, field_dev), y_tr)
         (loss_match + loss_field).backward()
         optimizer.step()
         if val_my.shape[0] > 0:
-            predictor.eval()
+            scorer.eval()
             with torch.no_grad():
-                val_p = predictor.predict_equity(val_my, val_opp).cpu()
-            cur_bce = evaluate_v0_metrics(val_p, val_ds.matchup_outcomes)["bce"]
+                val_p = scorer.predict_equity(val_my, val_opp).cpu()
+            cur_bce = evaluate_deck_scorer_metrics(val_p, val_ds.matchup_outcomes)["bce"]
             if cur_bce < best_bce:
                 best_bce = cur_bce
-                best_state = {k: v.detach().cpu().clone() for k, v in predictor.state_dict().items()}
+                best_state = {k: v.detach().cpu().clone() for k, v in scorer.state_dict().items()}
 
-    predictor.load_state_dict(best_state)
-    predictor.eval()
+    scorer.load_state_dict(best_state)
+    scorer.eval()
     with torch.no_grad():
-        val_match_p = predictor.predict_equity(val_my, val_opp).cpu() if val_my.shape[0] > 0 else torch.empty(0)
-        val_field_p = predictor.predict_equity(val_my, field_dev).cpu() if val_my.shape[0] > 0 else torch.empty(0)
-    predictor.cpu().eval()
-    return predictor, {
+        val_match_p = scorer.predict_equity(val_my, val_opp).cpu() if val_my.shape[0] > 0 else torch.empty(0)
+        val_field_p = scorer.predict_equity(val_my, field_dev).cpu() if val_my.shape[0] > 0 else torch.empty(0)
+    scorer.cpu().eval()
+    return scorer, {
         "constant_05_bce": round(math.log(2.0), 4),
-        "matchup_val": evaluate_v0_metrics(val_match_p, val_ds.matchup_outcomes),
-        "field_v0_val": evaluate_v0_metrics(val_field_p, val_ds.matchup_outcomes),
+        "matchup_val": evaluate_deck_scorer_metrics(val_match_p, val_ds.matchup_outcomes),
+        "field_val": evaluate_deck_scorer_metrics(val_field_p, val_ds.matchup_outcomes),
     }
 
 
@@ -525,18 +525,18 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
         belief_net, val_ds, copy_limits=prior.copy_limits, device=torch.device("cpu")
     )
 
-    _log_phase(t0, f"[4/5] Training Turn-0 MatchupPredictor V_0 ({cfg.v0_epochs} epochs) on {device}")
-    v0_model, v0_metrics = _train_v0_model(
+    _log_phase(t0, f"[4/5] Training pre-game DeckScorer ({cfg.deck_scorer_epochs} epochs) on {device}")
+    deck_scorer, deck_scorer_metrics = _train_deck_scorer_model(
         train_ds=train_ds,
         val_ds=val_ds,
         prior=prior,
         card_encoder=build_program_card_encoder(catalog.card_names),
-        epochs=cfg.v0_epochs,
-        lr=cfg.v0_lr,
+        epochs=cfg.deck_scorer_epochs,
+        lr=cfg.deck_scorer_lr,
         device=device,
         seed=cfg.seed,
     )
-    save_v0_checkpoint(belief_dir / "v0.pt", v0_model)
+    save_deck_scorer_checkpoint(belief_dir / "deck_scorer.pt", deck_scorer)
 
     _log_phase(t0, f"[5/5] Arena H2H ({cfg.arena_deals} deals)")
     arena_records = _run_arena_h2h(cfg, belief_dir=belief_dir, device=device)
@@ -555,7 +555,7 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
             "bayesian_pool_prior": evaluate_belief_metrics(bayes_d, bayes_h, dataset=val_ds),
             "trained_belief_net": evaluate_belief_metrics(net_d, net_h, dataset=val_ds),
         },
-        "v0_val": v0_metrics,
+        "deck_scorer_val": deck_scorer_metrics,
         "arena_matches": arena_records,
     }
     (cfg.out_dir / "experiment_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -565,7 +565,7 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
 def _parse_args(argv: Sequence[str] | None = None) -> BeliefExperimentConfig:
     parser = argparse.ArgumentParser(
         prog="jace.train.belief",
-        description="Train and evaluate BeliefNet, V0, and Search",
+        description="Train and evaluate BeliefNet, DeckScorer, and Search",
     )
     parser.add_argument("--decks-path", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -580,8 +580,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> BeliefExperimentConfig:
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--v0-epochs", type=int, default=30)
-    parser.add_argument("--v0-lr", type=float, default=2e-3)
+    parser.add_argument("--deck-scorer-epochs", type=int, default=30)
+    parser.add_argument("--deck-scorer-lr", type=float, default=2e-3)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=9901)
     parser.add_argument("--arena-deals", type=int, default=0)
@@ -604,8 +604,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> BeliefExperimentConfig:
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
-        v0_epochs=args.v0_epochs,
-        v0_lr=args.v0_lr,
+        deck_scorer_epochs=args.deck_scorer_epochs,
+        deck_scorer_lr=args.deck_scorer_lr,
         device=args.device,
         seed=args.seed,
         arena_deals=args.arena_deals,

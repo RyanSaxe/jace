@@ -1,12 +1,12 @@
-/** Turn-0 Opening Hand vs V0 baseline comparison and pre-game V0 summary strip. */
+/** Opening Hand vs Deck Scorer baseline comparison and pre-game Deck Scorer summary strip. */
 
 import type { ReactNode } from "react";
 import type {
   BeliefInferResponse,
   BoardState,
+  DeckScorerInfo,
   EvaluationPair,
   SearchEvaluateResponse,
-  TurnZeroV0Info,
 } from "@/lib/types";
 import {
   type TabletopBeliefDockProps,
@@ -14,66 +14,67 @@ import {
   signedToneClass,
 } from "./useBeliefSearch";
 
-function resolveV0Equity(
-  v0: TurnZeroV0Info | null,
+function resolveDeckScoreEquity(
+  deckScorer: DeckScorerInfo | null,
   belief: BeliefInferResponse | null,
   searchResult: SearchEvaluateResponse | null,
 ): number | null {
-  if (v0) return v0.v0_equity;
-  if (belief) return belief.v0_equity;
-  return searchResult?.v0_equity ?? null;
+  if (deckScorer) return deckScorer.deck_score_equity;
+  if (belief) return belief.deck_score_equity;
+  return searchResult?.deck_score_equity ?? null;
 }
 
-function resolveV0Context(
+function resolveDeckScorerContext(
   board: BoardState,
   ctrl: TabletopBeliefDockProps,
-): { v0: TurnZeroV0Info | null; isTurnZero: boolean; v0Equity: number | null } {
-  const v0 = ctrl.belief?.v0 ?? ctrl.searchResult?.v0 ?? null;
+): { deckScorer: DeckScorerInfo | null; isTurnZero: boolean; deckScoreEquity: number | null } {
+  const deckScorer = ctrl.belief?.deck_scorer ?? ctrl.searchResult?.deck_scorer ?? null;
   const isTurnZero =
-    board.turn === 0 || board.action_space_kind === "MULLIGAN" || Boolean(v0?.is_turn0);
-  const v0Equity = resolveV0Equity(v0, ctrl.belief, ctrl.searchResult);
-  return { v0, isTurnZero, v0Equity };
+    board.turn === 0 || board.action_space_kind === "MULLIGAN" || Boolean(deckScorer?.is_turn0);
+  const deckScoreEquity = resolveDeckScoreEquity(deckScorer, ctrl.belief, ctrl.searchResult);
+  return { deckScorer, isTurnZero, deckScoreEquity };
 }
 
-function resolveTurnZeroNumbers(
-  v0: TurnZeroV0Info | null,
-  v0Equity: number | null,
+function resolveOpeningHandNumbers(
+  deckScorer: DeckScorerInfo | null,
+  deckScoreEquity: number | null,
   primaryWin: number,
 ): { keepV: number; delta: number | null; rec: "Keep" | "Mulligan" } {
-  const keepV = v0 ? v0.keep_v : primaryWin;
+  const keepV = deckScorer ? deckScorer.keep_v : primaryWin;
   let delta: number | null = null;
-  if (v0) delta = v0.delta;
-  else if (v0Equity !== null) delta = keepV - v0Equity;
+  if (deckScorer) delta = deckScorer.delta;
+  else if (deckScoreEquity !== null) delta = keepV - deckScoreEquity;
   let rec: "Keep" | "Mulligan" = "Keep";
-  if (v0) rec = v0.recommendation;
+  if (deckScorer) rec = deckScorer.recommendation;
   else if (delta !== null && delta < 0) rec = "Mulligan";
   return { keepV, delta, rec };
 }
 
-function OpeningHandV0Strip(props: {
+function OpeningHandDeckScorerStrip(props: {
   keepV: number;
-  v0Equity: number | null;
+  deckScoreEquity: number | null;
   delta: number | null;
   rec: "Keep" | "Mulligan";
   onInferBelief: () => void;
 }): ReactNode {
   const recCls =
     props.rec === "Keep" ? "text-[var(--win)] font-semibold" : "text-[var(--loss)] font-semibold";
-  const v0Text = props.v0Equity === null ? "—" : `${(props.v0Equity * 100).toFixed(1)}%`;
+  const deckScoreText =
+    props.deckScoreEquity === null ? "—" : `${(props.deckScoreEquity * 100).toFixed(1)}%`;
   const deltaText = props.delta === null ? "—" : formatSignedDeltaPct(props.delta);
   const deltaCls = props.delta === null ? "text-[var(--text-3)]" : signedToneClass(props.delta);
 
   return (
     <div className="px-3 py-2 border-b border-[var(--border)] flex flex-col gap-1 shrink-0">
       <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[var(--text-3)]">
-        <span>Turn 0 · Opening Hand vs V₀</span>
-        {props.v0Equity === null ? (
+        <span>Turn 0 · Opening Hand vs Deck Scorer</span>
+        {props.deckScoreEquity === null ? (
           <button
             type="button"
             onClick={props.onInferBelief}
             className="normal-case font-medium text-[var(--accent)] hover:underline cursor-pointer"
           >
-            Compute V₀
+            Compute Deck Score
           </button>
         ) : (
           <span className={`normal-case tabular ${recCls}`}>{props.rec}</span>
@@ -85,8 +86,8 @@ function OpeningHandV0Strip(props: {
           <strong className="text-[var(--text)]">{(props.keepV * 100).toFixed(1)}%</strong>
         </div>
         <div className="flex flex-col">
-          <span className="text-[9.5px] text-[var(--text-3)]">Deck V₀(D, P₀)</span>
-          <strong className="text-[var(--text)]">{v0Text}</strong>
+          <span className="text-[9.5px] text-[var(--text-3)]">Deck Scorer</span>
+          <strong className="text-[var(--text)]">{deckScoreText}</strong>
         </div>
         <div className="flex flex-col text-right">
           <span className="text-[9.5px] text-[var(--text-3)]">Delta</span>
@@ -97,32 +98,39 @@ function OpeningHandV0Strip(props: {
   );
 }
 
-export function TurnZeroV0Strip(props: {
+export function DeckScorerStrip(props: {
   board: BoardState;
   evaluation: EvaluationPair;
   ctrl: TabletopBeliefDockProps;
 }): ReactNode {
-  const { v0, isTurnZero, v0Equity } = resolveV0Context(props.board, props.ctrl);
-  if (!isTurnZero && v0Equity === null) return null;
-  if (!isTurnZero && v0Equity !== null) {
+  const { deckScorer, isTurnZero, deckScoreEquity } = resolveDeckScorerContext(
+    props.board,
+    props.ctrl,
+  );
+  if (!isTurnZero && deckScoreEquity === null) return null;
+  if (!isTurnZero && deckScoreEquity !== null) {
     return (
       <div className="px-3 py-1.5 border-b border-[var(--border)] flex items-center justify-between text-[10.5px] shrink-0">
         <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-3)]">
-          Pre-game V₀
+          Pre-game Deck Scorer
         </span>
         <span className="tabular font-semibold text-[var(--text-2)]">
-          {(v0Equity * 100).toFixed(1)}%
+          {(deckScoreEquity * 100).toFixed(1)}%
         </span>
       </div>
     );
   }
   const primaryWin = props.evaluation.primary.wdl?.win ?? null;
-  if (v0 === null && primaryWin === null) return null;
-  const { keepV, delta, rec } = resolveTurnZeroNumbers(v0, v0Equity, primaryWin ?? 0.5);
+  if (deckScorer === null && primaryWin === null) return null;
+  const { keepV, delta, rec } = resolveOpeningHandNumbers(
+    deckScorer,
+    deckScoreEquity,
+    primaryWin ?? 0.5,
+  );
   return (
-    <OpeningHandV0Strip
+    <OpeningHandDeckScorerStrip
       keepV={keepV}
-      v0Equity={v0Equity}
+      deckScoreEquity={deckScoreEquity}
       delta={delta}
       rec={rec}
       onInferBelief={props.ctrl.onInferBelief}

@@ -10,7 +10,7 @@ import type {
   SearchActionRow,
   SearchWorldBudget,
 } from "@/lib/types";
-import { TurnZeroV0Strip } from "./TurnZeroV0Strip";
+import { DeckScorerStrip } from "./DeckScorerStrip";
 import {
   type TabletopBeliefDockProps,
   formatSignedDeltaPct,
@@ -274,7 +274,7 @@ export function BeliefDockBody(props: {
   return (
     <>
       <BeliefSearchBar ctrl={ctrl} />
-      <TurnZeroV0Strip board={props.board} evaluation={props.evaluation} ctrl={ctrl} />
+      <DeckScorerStrip board={props.board} evaluation={props.evaluation} ctrl={ctrl} />
       {ctrl.mode === "search" ? (
         <SearchMovesList
           board={props.board}

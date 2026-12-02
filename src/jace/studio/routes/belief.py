@@ -10,12 +10,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from jace.studio.routes.belief_service import (
-    DEFAULT_V0_EQUITY,
+    DEFAULT_DECK_SCORE_EQUITY,
     BeliefInferRequest,
     BeliefOverrideModel,
     BeliefProjectRequest,
     SearchEvaluateRequest,
-    compute_turn0_v0,
+    compute_pregame_deck_scorer,
     execute_search,
     format_search_actions,
     load_step_belief,
@@ -45,14 +45,18 @@ __all__ = (
 def register_belief_and_search_routes(
     app: FastAPI, *, runs_dir: Path, replays: ReplayService, inference: InferenceEngine, index: StudioIndex
 ) -> None:
-    @app.post("/api/belief/infer", summary="Infer full-format opponent belief and Turn-0 V0 equity")
+    @app.post("/api/belief/infer", summary="Infer full-format opponent belief and pre-game Deck Scorer equity")
     def belief_infer(req: BeliefInferRequest) -> dict[str, object]:
         game, _, obs, _, belief, revealed, has_net, history_events = load_step_belief(
             req, runs_dir=runs_dir, replays=replays, index=index
         )
         acting_seat = int(obs.agent.player_index)
-        v0_equity = float(belief.matchup_equity) if belief.matchup_equity is not None else DEFAULT_V0_EQUITY
-        v0_info = compute_turn0_v0(obs, inference=inference, game=game, ckpt_a=None, v0_equity=v0_equity)
+        deck_score_equity = (
+            float(belief.matchup_equity) if belief.matchup_equity is not None else DEFAULT_DECK_SCORE_EQUITY
+        )
+        deck_scorer_info = compute_pregame_deck_scorer(
+            obs, inference=inference, game=game, ckpt_a=None, deck_score_equity=deck_score_equity
+        )
         cards, pinned_total, unedited_count, unedited_mass = serialize_belief_cards(
             belief, revealed=revealed, override=None
         )
@@ -72,9 +76,9 @@ def register_belief_and_search_routes(
             "history_events": history_events,
             "acting_seat": acting_seat,
             "perspective": "hero" if acting_seat == game.hero_seat else "opponent",
-            "matchup_equity": round(v0_equity, 4),
-            "v0_equity": round(v0_equity, 4),
-            "v0": v0_info,
+            "matchup_equity": round(deck_score_equity, 4),
+            "deck_score_equity": round(deck_score_equity, 4),
+            "deck_scorer": deck_scorer_info,
         }
 
     @app.post("/api/belief/project", summary="Project user counterfactual belief overrides onto legal distribution")
@@ -124,8 +128,12 @@ def register_belief_and_search_routes(
             copy_limits=prior.copy_limits,
             override=override,
         )
-        v0_equity = float(belief.matchup_equity) if belief.matchup_equity is not None else DEFAULT_V0_EQUITY
-        v0_info = compute_turn0_v0(obs, inference=inference, game=game, ckpt_a=req.ckpt_a, v0_equity=v0_equity)
+        deck_score_equity = (
+            float(belief.matchup_equity) if belief.matchup_equity is not None else DEFAULT_DECK_SCORE_EQUITY
+        )
+        deck_scorer_info = compute_pregame_deck_scorer(
+            obs, inference=inference, game=game, ckpt_a=req.ckpt_a, deck_score_equity=deck_score_equity
+        )
         skipped = (
             result.worlds_sampled == 0
             and req.worlds > 0
@@ -145,6 +153,6 @@ def register_belief_and_search_routes(
             "acting_seat": acting_seat,
             "perspective": "hero" if acting_seat == game.hero_seat else "opponent",
             "warnings": list(result.warnings),
-            "v0_equity": round(v0_equity, 4),
-            "v0": v0_info,
+            "deck_score_equity": round(deck_score_equity, 4),
+            "deck_scorer": deck_scorer_info,
         }

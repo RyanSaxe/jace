@@ -6,7 +6,7 @@ a one-layer GRU over packed real tokens only, matching gameplay RL's
 `SemanticCardEncoder` pattern with zero per-card ID parameters and zero engine
 or `manabot` imports.
 
-Every downstream model (`BeliefNet`, `SetTransformerPrior`, `MatchupPredictor`,
+Every downstream model (`BeliefNet`, `SetTransformerPrior`, `DeckScorer`,
 `PolicyBeliefAuxHead`, and future draft/deck models) reads card vectors through
 the `CardVectors` protocol and owns its own task-specific projection head.
 """
@@ -363,7 +363,7 @@ class PackedProgramEncoder(nn.Module):
         """Rebind catalog buffers to `card_names` from `managym` (or explicit `programs`/`vocabulary`).
 
         Preserves 100% of the trained `token_embedding`, GRU `encoder`, and `norm`
-        weights so a `BeliefNet` or `MatchupPredictor` can evaluate zero-shot on an
+        weights so a `BeliefNet` or `DeckScorer` can evaluate zero-shot on an
         unseen set.
         """
         # Lazy imports keep `jace.cards` free of engine startup overhead and avoid a cards<->data cycle.

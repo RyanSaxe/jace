@@ -1,4 +1,4 @@
-/** Behavioral tests for Tabletop Policy/Search toggle, world budget, Turn-0 V0 strip, Belief Editor drawer, and HTTP 422 handling. */
+/** Behavioral tests for Tabletop Policy/Search toggle, world budget, Deck Scorer strip, Belief Editor drawer, and HTTP 422 handling. */
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -128,10 +128,10 @@ const INFER_RESPONSE: BeliefInferResponse = {
   unedited_mass: 1,
   prior_backend: "dynamic_run_decks",
   matchup_equity: 0.54,
-  v0_equity: 0.54,
-  v0: {
+  deck_score_equity: 0.54,
+  deck_scorer: {
     is_turn0: true,
-    v0_equity: 0.54,
+    deck_score_equity: 0.54,
     keep_v: 0.612,
     delta: 0.072,
     recommendation: "Keep",
@@ -202,8 +202,8 @@ function makeSearchResponse(worlds: number, keepWr: number): SearchEvaluateRespo
     rollout_horizon: 24,
     elapsed_ms: 148.4,
     opp_hand_size: 8,
-    v0: INFER_RESPONSE.v0,
-    v0_equity: 0.54,
+    deck_scorer: INFER_RESPONSE.deck_scorer,
+    deck_score_equity: 0.54,
   };
 }
 
@@ -288,7 +288,7 @@ describe("TabletopBelief & Search UI", () => {
     vi.unstubAllGlobals();
   });
 
-  it("toggles Policy/Search, switches world budget, displays Turn-0 V0, edits belief with 422 error, and applies overrides to Search", async () => {
+  it("toggles Policy/Search, switches world budget, displays Deck Scorer, edits belief with 422 error, and applies overrides to Search", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     let projectCalls = 0;
 
@@ -326,10 +326,10 @@ describe("TabletopBelief & Search UI", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText(/Turn 0 · Opening Hand vs V₀/i)).toBeInTheDocument();
+      expect(screen.getByText(/Turn 0 · Opening Hand vs Deck Scorer/i)).toBeInTheDocument();
     });
 
-    // Switch from Policy to Search and inspect Turn-0 V0 + Search results (98% gate enabled by default).
+    // Switch from Policy to Search and inspect Deck Scorer + Search results (98% gate enabled by default).
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => {
       expect(screen.getByText(/Search \(16w · 24p\)/i)).toBeInTheDocument();

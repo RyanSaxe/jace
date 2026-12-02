@@ -52,7 +52,7 @@ uv sync --extra studio
 uv run --extra studio pytest -q                     # unit tests
 uv run python -m jace.train.ten_decks --help        # 10-deck lab (no external data)
 uv run python -m jace.train.full_data --help        # full 17Lands self-play
-uv run python -m jace.train.belief --help           # standalone belief and Turn-0 V_0 training
+uv run python -m jace.train.belief --help           # standalone belief and DeckScorer training
 uv run python -m jace.forks.arena --help            # closed-decklist search Arena matches
 uv run scripts/colab_run.py --help                  # Google Colab GPU launcher
 npm --prefix web ci && npm --prefix web run build

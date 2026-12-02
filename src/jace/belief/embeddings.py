@@ -1,7 +1,7 @@
 """Pure-tensor card embedding re-exports and permutation-invariant set encoders for `jace.belief`.
 
 Re-exports `CardVectors`, `CardTable`, and `own_parameters` from `jace.cards` so
-`BeliefNet`, `SetTransformerPrior`, `MatchupPredictor` (`V_0`), and `PolicyBeliefAuxHead`
+`BeliefNet`, `SetTransformerPrior`, `DeckScorer`, and `PolicyBeliefAuxHead`
 all read card vectors through one canonical interface (whether backed by a live
 `PackedProgramEncoder` or a frozen `CardTable` buffer). `CardSetEncoder` encodes a
 deck or multiset of cards as a permutation-invariant set of tokens with `log1p`

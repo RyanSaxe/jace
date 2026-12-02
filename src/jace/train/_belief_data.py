@@ -1,4 +1,4 @@
-"""Parallel closed-decklist gameplay data collector for `BeliefNet` and Turn-0 `V_0`.
+"""Parallel closed-decklist gameplay data collector for `BeliefNet` and `DeckScorer`.
 
 Plays real closed-decklist games on `train` or `held_out` deck splits using a
 policy checkpoint (or `heuristic`), recording exact public belief inputs,

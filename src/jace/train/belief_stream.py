@@ -1,11 +1,11 @@
-"""Live RL-stream training for history-aware `BeliefNet`, `V_0`, and policy belief-memory.
+"""Live RL-stream training for history-aware `BeliefNet`, `DeckScorer`, and policy belief-memory.
 
 Consumes newly recorded closed-decklist self-play games incrementally from
 `games/train.jsonl` during `jace.train.full_data` training, replaying each game
 in Rust (`managym.Env`) with zero extra policy inference to recover exact rolling
 public history, ground-truth hidden opponent hand and unseen deck targets, and
 game outcomes. Keeps `FormatPrior` strictly frozen on human `train_decks` (zero
-builder-deck drift) while training `BeliefNet`, `MatchupPredictor` (`V_0`), and
+builder-deck drift) while training `BeliefNet`, `DeckScorer`, and
 an optional differentiable `PolicyBeliefAuxHead` on `ActorCritic.decision_memory`.
 """
 
@@ -29,8 +29,8 @@ from jace.belief import (
     BayesianDeckPoolPrior,
     BeliefHistoryBuffer,
     BeliefNet,
+    DeckScorer,
     FormatPrior,
-    MatchupPredictor,
     PolicyBeliefAuxHead,
     belief_loss,
     fit_format_prior,
@@ -48,8 +48,8 @@ from jace.train.belief import (
     _predict_belief_batched,
     build_program_card_encoder,
     evaluate_belief_metrics,
-    evaluate_v0_metrics,
-    save_v0_checkpoint,
+    evaluate_deck_scorer_metrics,
+    save_deck_scorer_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -77,7 +77,7 @@ _BASIC_LIMIT = 20.0
 _DEFAULT_LIMIT = 4.0
 _MIN_AUX_ROWS = 4
 _MIN_TRAIN_ROWS = 32
-_MIN_V0_ROWS = 8
+_MIN_DECK_SCORER_ROWS = 8
 _MAX_REPLAY_ACTIONS = 600
 _LOGGER = logging.getLogger(__name__)
 
@@ -345,13 +345,13 @@ class BeliefStreamTrainer:
             dropout=0.2,
             use_history=True,
         ).to(self._device)
-        self.v0 = MatchupPredictor(
+        self.deck_scorer = DeckScorer(
             build_program_card_encoder(catalog.card_names), width=32, layers=2, heads=4, dropout=0.3
         ).to(self._device)
         if resume:
             self._restore_existing_checkpoints()
         self._belief_opt = torch.optim.AdamW(self.belief_net.parameters(), lr=spec.lr, weight_decay=1e-2)
-        self._v0_opt = torch.optim.AdamW(self.v0.parameters(), lr=spec.lr, weight_decay=5e-2)
+        self._deck_scorer_opt = torch.optim.AdamW(self.deck_scorer.parameters(), lr=spec.lr, weight_decay=5e-2)
 
         self.policy_aux_head: PolicyBeliefAuxHead | None = None
         self._aux_opt: torch.optim.Optimizer | None = None
@@ -382,18 +382,18 @@ class BeliefStreamTrainer:
         ):
             _LOGGER.info("restored BeliefNet weights from %s", belief_dir / "belief_net.pt")
         if _restore_stream_checkpoint(
-            self.v0,
-            belief_dir / "v0.pt",
+            self.deck_scorer,
+            belief_dir / "deck_scorer.pt",
             embedding_prefix="deck_encoder.embedding.",
             device=self._device,
         ):
-            _LOGGER.info("restored V0 weights from %s", belief_dir / "v0.pt")
+            _LOGGER.info("restored DeckScorer weights from %s", belief_dir / "deck_scorer.pt")
 
     def save_checkpoints(self) -> None:
         belief_dir = self._layout.root / "belief"
         belief_dir.mkdir(parents=True, exist_ok=True)
         save_belief_net(belief_dir / "belief_net.pt", self.belief_net)
-        save_v0_checkpoint(belief_dir / "v0.pt", self.v0)
+        save_deck_scorer_checkpoint(belief_dir / "deck_scorer.pt", self.deck_scorer)
 
     def _save_prior(self) -> None:
         belief_dir = self._layout.root / "belief"
@@ -529,38 +529,38 @@ class BeliefStreamTrainer:
             self._belief_opt.step()
             b_losses.append(float(loss.item()))
 
-        v0_loss_val = self._train_v0_steps()
+        deck_scorer_loss_val = self._train_deck_scorer_steps()
         metrics: dict[str, float] = {
             "belief_stream_games": float(self._games_ingested),
             "belief_stream_rows": float(len(self._rows)),
             "belief_stream_train_loss": round(sum(b_losses) / len(b_losses), 4),
-            "v0_stream_train_loss": round(v0_loss_val, 4),
+            "deck_scorer_stream_train_loss": round(deck_scorer_loss_val, 4),
         }
         if self._last_aux_loss is not None:
             metrics["belief_policy_aux_loss"] = round(self._last_aux_loss, 4)
         append_metric(self._layout, {"kind": "belief_stream", "update": update_idx, **metrics})
         return metrics
 
-    def _train_v0_steps(self) -> float:
-        if len(self._outcomes) < _MIN_V0_ROWS:
+    def _train_deck_scorer_steps(self) -> float:
+        if len(self._outcomes) < _MIN_DECK_SCORER_ROWS:
             return math.log(2.0)
         out_list = list(self._outcomes)
         loss_fn = nn.BCEWithLogitsLoss()
         field_dev = self.prior.mean_copies.to(device=self._device, dtype=torch.float32)
-        self.v0.train()
-        v0_losses: list[float] = []
+        self.deck_scorer.train()
+        scorer_losses: list[float] = []
         for _ in range(self.spec.steps_per_update):
             sample_o = self._rng.sample(out_list, k=min(self.spec.batch_size, len(out_list)))
             my_d = torch.stack([o[0] for o in sample_o]).to(self._device)
             opp_d = torch.stack([o[1] for o in sample_o]).to(self._device)
             y = torch.tensor([o[2] for o in sample_o], dtype=torch.float32, device=self._device)
-            self._v0_opt.zero_grad(set_to_none=True)
-            v_loss = loss_fn(self.v0(my_d, opp_d), y) + loss_fn(self.v0(my_d, field_dev), y)
+            self._deck_scorer_opt.zero_grad(set_to_none=True)
+            v_loss = loss_fn(self.deck_scorer(my_d, opp_d), y) + loss_fn(self.deck_scorer(my_d, field_dev), y)
             v_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.v0.parameters(), 1.0)
-            self._v0_opt.step()
-            v0_losses.append(float(v_loss.item()) * 0.5)
-        return sum(v0_losses) / len(v0_losses)
+            torch.nn.utils.clip_grad_norm_(self.deck_scorer.parameters(), 1.0)
+            self._deck_scorer_opt.step()
+            scorer_losses.append(float(v_loss.item()) * 0.5)
+        return sum(scorer_losses) / len(scorer_losses)
 
     def prepare_policy_belief_aux(self, agent: PolicyNet, update_idx: int) -> AuxLossFn | None:
         if self.policy_aux_head is None or self._aux_opt is None:
@@ -628,17 +628,17 @@ class BeliefStreamTrainer:
             self.belief_net, val_ds, copy_limits=self.prior.copy_limits, device=self._device
         )
         b_metrics = evaluate_belief_metrics(pred_d, pred_h, dataset=val_ds)
-        self.v0.eval()
+        self.deck_scorer.eval()
         with torch.no_grad():
-            v0_p = (
-                self.v0.predict_equity(
+            deck_scorer_p = (
+                self.deck_scorer.predict_equity(
                     val_ds.matchup_my_decks.to(self._device),
                     val_ds.matchup_opp_decks.to(self._device),
                 ).cpu()
                 if val_ds.matchup_outcomes.numel() > 0
                 else torch.empty(0)
             )
-        v0_metrics = evaluate_v0_metrics(v0_p, val_ds.matchup_outcomes)
+        deck_scorer_metrics = evaluate_deck_scorer_metrics(deck_scorer_p, val_ds.matchup_outcomes)
         summary: dict[str, object] = {
             "kind": "belief_eval",
             "update": update_idx,
@@ -648,8 +648,8 @@ class BeliefStreamTrainer:
             "belief_val_total_log_loss": b_metrics["total_log_loss"],
             "belief_val_recall_at_5": b_metrics["hand_recall_at_5"],
             "belief_val_recall_at_10": b_metrics["hand_recall_at_10"],
-            "v0_val_bce": v0_metrics["bce"],
-            "v0_val_roc_auc": v0_metrics["roc_auc"],
+            "deck_scorer_val_bce": deck_scorer_metrics["bce"],
+            "deck_scorer_val_roc_auc": deck_scorer_metrics["roc_auc"],
         }
         append_metric(self._layout, summary)
         return summary

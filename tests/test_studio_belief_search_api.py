@@ -73,10 +73,10 @@ def test_belief_infer_and_project_valid_and_422(tmp_path: Path) -> None:
     assert len(inferred["revealed_counts"]) == len(inferred["card_names"])
     assert inferred["opp_hand_size"] >= 0
     assert inferred["opp_library_size"] >= 0
-    assert isinstance(inferred["v0_equity"], float)
-    assert inferred["v0"] is not None
-    assert inferred["v0"]["is_turn0"] is True
-    assert inferred["v0"]["recommendation"] in {"Keep", "Mulligan"}
+    assert isinstance(inferred["deck_score_equity"], float)
+    assert inferred["deck_scorer"] is not None
+    assert inferred["deck_scorer"]["is_turn0"] is True
+    assert inferred["deck_scorer"]["recommendation"] in {"Keep", "Mulligan"}
 
     opp_hand_size = int(inferred["opp_hand_size"])
     pin_card = "Boiling Rock Rioter"

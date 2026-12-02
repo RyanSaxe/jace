@@ -49,13 +49,13 @@ uv run python -m jace.train.full_data \
 
 Pass `--init-checkpoint <path>` with a new `--run-id` to start a fresh schedule
 from a `.safetensors` checkpoint. Add `--belief-stream --belief-aux-weight 0.0`
-to train the history-aware `BeliefNet` and Turn-0 `V_0` online from recorded
+to train the history-aware `BeliefNet` and `DeckScorer` online from recorded
 self-play games without perturbing the policy trunk.
 
-## Belief, Turn-0 `V_0`, and search Arena
+## Belief, `DeckScorer`, and search Arena
 
-Train a standalone `FormatPrior`, history-aware `BeliefNet`, and Turn-0
-`MatchupPredictor` (`V_0`) from closed-decklist gameplay:
+Train a standalone `FormatPrior`, history-aware `BeliefNet`, and pre-game
+`DeckScorer` from closed-decklist gameplay:
 
 ```sh
 uv run python -m jace.train.belief \

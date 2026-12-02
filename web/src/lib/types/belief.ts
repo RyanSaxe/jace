@@ -1,4 +1,4 @@
-/** Closed-decklist opponent belief, Turn-0 V0 baseline, and local search TypeScript interfaces. */
+/** Closed-decklist opponent belief, pre-game Deck Scorer baseline, and local search TypeScript interfaces. */
 
 export type DockAnalysisMode = "policy" | "search";
 
@@ -20,9 +20,9 @@ export interface BeliefCardEntry {
   multiplier: number;
 }
 
-export interface TurnZeroV0Info {
+export interface DeckScorerInfo {
   is_turn0: boolean;
-  v0_equity: number;
+  deck_score_equity: number;
   keep_v: number;
   delta: number;
   recommendation: "Keep" | "Mulligan";
@@ -45,8 +45,8 @@ export interface BeliefInferResponse {
   acting_seat?: number;
   perspective?: "hero" | "opponent";
   matchup_equity: number;
-  v0_equity: number;
-  v0: TurnZeroV0Info | null;
+  deck_score_equity: number;
+  deck_scorer: DeckScorerInfo | null;
 }
 
 export interface BeliefProjectResponse {
@@ -88,8 +88,8 @@ export interface SearchEvaluateResponse {
   acting_seat?: number;
   perspective?: "hero" | "opponent";
   warnings?: string[];
-  v0?: TurnZeroV0Info | null;
-  v0_equity?: number | null;
+  deck_scorer?: DeckScorerInfo | null;
+  deck_score_equity?: number | null;
 }
 
 export type SearchEvaluateResult =

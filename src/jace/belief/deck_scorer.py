@@ -1,11 +1,12 @@
-"""Pre-game matchup value predictor `V_0(D_me, P_0 or D_opp)` and opening-hand comparison.
+"""Pre-game deck scorer (`DeckScorer`) and opening-hand mulligan comparison.
 
-`MatchupPredictor` reuses `CardSetEncoder` over frozen `CardVectors` with zero
+`DeckScorer` reuses `CardSetEncoder` over frozen `CardVectors` with zero
 per-card ID parameters to predict pre-game win-rate logits between a hero deck
-and an opponent deck belief. `score_deck_vs_field` adapts `MatchupPredictor`
-against a `FormatPrior` field mean to match `jace.decks.score.Scorer`.
-`evaluate_opening_hand_vs_v0` compares an opening-hand value estimate directly
-against `V_0` with no special-case mulligan network or hand-coded rules.
+and an opponent deck belief. `score_deck_vs_field` adapts `DeckScorer`
+against a `FormatPrior` field mean to match `jace.belief.embeddings.Scorer`.
+`evaluate_opening_hand_vs_deck_scorer` compares an opening-hand value estimate
+directly against pre-game deck equity with no special-case mulligan network or
+hand-coded rules.
 """
 
 import math
@@ -18,15 +19,15 @@ from jace.belief.embeddings import CardSetEncoder, CardVectors
 from jace.belief.types import FormatPrior
 
 __all__ = (
-    "MatchupPredictor",
-    "evaluate_opening_hand_vs_v0",
+    "DeckScorer",
+    "evaluate_opening_hand_vs_deck_scorer",
     "score_deck_vs_field",
 )
 
 _MATRIX_NDIM = 2
 
 
-class MatchupPredictor(nn.Module):
+class DeckScorer(nn.Module):
     def __init__(
         self,
         embedding: CardVectors,
@@ -70,31 +71,31 @@ def score_deck_vs_field(
     decks: Tensor,
     *,
     format_prior: FormatPrior,
-    predictor: MatchupPredictor,
+    scorer: DeckScorer,
 ) -> Tensor:
     field = format_prior.mean_copies.to(device=decks.device, dtype=torch.float32)
-    return predictor(decks, field)
+    return scorer(decks, field)
 
 
-def evaluate_opening_hand_vs_v0(
+def evaluate_opening_hand_vs_deck_scorer(
     hand_value_v: float,
     *,
-    v0_equity: float,
+    deck_score_equity: float,
     mulligans_taken: int = 0,
 ) -> dict[str, float | str]:
-    if not math.isfinite(hand_value_v) or not math.isfinite(v0_equity):
-        msg = "hand_value_v and v0_equity must be finite numbers"
+    if not math.isfinite(hand_value_v) or not math.isfinite(deck_score_equity):
+        msg = "hand_value_v and deck_score_equity must be finite numbers"
         raise ValueError(msg)
     if mulligans_taken < 0:
         msg = f"mulligans_taken must be non-negative, got {mulligans_taken}"
         raise ValueError(msg)
     keep_v = float(hand_value_v)
-    mulligan_v0 = float(v0_equity)
-    delta = keep_v - mulligan_v0
+    mulligan_baseline = float(deck_score_equity)
+    delta = keep_v - mulligan_baseline
     recommendation = "keep" if delta >= 0.0 else "mulligan"
     return {
         "keep_v": keep_v,
-        "mulligan_v0": mulligan_v0,
+        "deck_score_equity": mulligan_baseline,
         "delta": delta,
         "mulligans_taken": float(mulligans_taken),
         "recommendation": recommendation,

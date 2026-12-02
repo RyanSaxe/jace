@@ -1,8 +1,8 @@
-/** Public exports for Tabletop opponent belief, Turn-0 V0 baseline, and local search UI. */
+/** Public exports for Tabletop opponent belief, pre-game Deck Scorer baseline, and local search UI. */
 
 export { BeliefEditorDrawer } from "./BeliefEditorDrawer";
 export { BeliefDockBody, BeliefSearchBar, SearchMovesList } from "./BeliefSearchPanel";
-export { TurnZeroV0Strip } from "./TurnZeroV0Strip";
+export { DeckScorerStrip } from "./DeckScorerStrip";
 export {
   type BeliefEditorDrawerProps,
   type BeliefSearchState,

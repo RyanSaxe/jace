@@ -74,20 +74,20 @@ decks.
 See [Gameplay RL](gameplay-rl.md) for the loss equations, schedules, and
 curriculum details.
 
-### 3. Closed-decklist belief, Turn-0 equity, and local search
+### 3. Closed-decklist belief, pre-game deck scoring, and local search
 
 Real Magic games hide the opponent's hand, library, and decklist. jace splits
 hidden-information inference from engine search across two layers:
 
-- **Pure-tensor belief and `V_0` (`jace.belief`).** `FormatPrior` and
+- **Pure-tensor belief and `DeckScorer` (`jace.belief`).** `FormatPrior` and
   `BayesianDeckPoolPrior` compute a legal deck-copy prior strictly from training
   decks. `BeliefNet` refines that prior from public board signals and a
   multi-turn `BeliefHistoryBuffer` (public events and earlier beliefs with
   sinusoidal recency encoding). `project_belief_overrides` projects interactive
   pin/exclude/multiplier edits onto the legal deck/hand simplex, and
-  `MatchupPredictor` (`V_0`) predicts pre-game win equity for Turn-0 mulligan
-  comparison. During self-play, `--belief-stream` (`jace.train.belief_stream`)
-  replays recorded games incrementally to train `BeliefNet` and `V_0` decoupled
+  `DeckScorer` predicts pre-game deck win equity for Turn-0 mulligan comparison.
+  During self-play, `--belief-stream` (`jace.train.belief_stream`) replays
+  recorded games incrementally to train `BeliefNet` and `DeckScorer` decoupled
   from policy gradients (`--belief-aux-weight 0.0`).
 - **Confidence-gated local search (`jace.forks.search`, `jace.forks.arena`).**
   `SearchPlayer` maintains a per-game `BeliefHistoryBuffer`, auto-pins publicly
@@ -116,8 +116,8 @@ noise:
 - **Jace Studio (`jace.studio`, `web/`).** A local FastAPI + DuckDB + React
   workbench indexes runs and replays, serves Tabletop game inspection with
   history-aware `BeliefNet` inference, an interactive Belief Editor drawer,
-  98%-gated local search by default, Turn-0 `V_0` keep/mulligan strips, and
-  Arena/Puzzle benchmark dashboards.
+  98%-gated local search by default, pre-game Deck Scorer keep/mulligan strips,
+  and Arena/Puzzle benchmark dashboards.
 - **Plain-file run storage (`jace.storage`).** Gameplay runs write
   Academy-compatible `.safetensors` checkpoints, `.policy.json` specs, replays,
   and atomically renamed `resume-state.pt` bundles so preempted local or Colab
