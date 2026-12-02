@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,10 +18,15 @@ from colab_run import (
     run_colab_training,
 )
 from jace.collect.agent import build_agent
+from jace.collect.decks import elemental_decks
+from jace.eval import puzzles as puzzles_mod
+from jace.eval.deals import build_deals, heuristic_player, play_match
 from jace.eval.puzzles import (
     PUZZLE_MIN_MAX_PLIES,
     PuzzleRecord,
     PuzzleSource,
+    _load_recorded_replays,
+    _replay_puzzle_observation,
     append_puzzle,
     load_puzzles,
     passes_value_prefilter,
@@ -31,6 +36,7 @@ from jace.eval.puzzles import (
     summarize_puzzle_scores,
     verify_puzzle_candidate,
 )
+from jace.policy import save_policy
 from jace.rl.ema import EmaWeights
 from jace.storage.gameplay import (
     DENSE_EARLY_UPDATES,
@@ -481,3 +487,59 @@ def test_puzzle_admission_gate_paired_crn_and_scoring() -> None:
     assert summary["total"] == 2
     assert summary["solved"] == 1
     assert summary["solve_rate"] == pytest.approx(0.5)
+
+
+def test_score_cli_preserves_closed_decklists_replay_setup(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runs_dir = tmp_path / "runs"
+    games_path = runs_dir / "exp" / "closed-run" / "games" / "eval-iter-0001.jsonl"
+    games_path.parent.mkdir(parents=True, exist_ok=True)
+
+    deals = build_deals(elemental_decks()[:2], count=1, seed=19, decklists="closed")
+    play_match(heuristic_player(), heuristic_player(), deals=deals, games_path=games_path, max_actions=30)
+
+    replays = _load_recorded_replays(games_path, run_id="exp/closed-run", iteration=1)
+    assert replays
+    replay = replays[0]
+    assert replay.decklists == "closed"
+
+    step = min(2, len(replay.actions))
+    closed_obs = _replay_puzzle_observation(replay, step=step)
+    assert closed_obs.opponent.main_counts is None
+    open_obs = _replay_puzzle_observation(replace(replay, decklists="open"), step=0)
+    assert open_obs.opponent.main_counts is not None
+
+    puzzle = replace(
+        _sample_puzzle("puz-closed-001", source="policy_disagreement"),
+        format_id="tla-limited-0.2.7",
+        run_id="exp/closed-run",
+        iteration=1,
+        game_idx=0,
+        step=step,
+        hero_seat=replay.hero_seat,
+        best_action_index=0,
+        alt_action_index=1,
+    )
+    append_puzzle(runs_dir, puzzle)
+
+    agent, obs_spec = build_agent(hidden_dim=16, attention_layers=1)
+    ckpt = tmp_path / "score_policy.safetensors"
+    save_policy(agent, obs_spec, path=ckpt)
+
+    code = puzzles_mod.main(
+        [
+            "score",
+            "--runs-dir",
+            str(runs_dir),
+            "--format",
+            "tla-limited-0.2.7",
+            "--checkpoint",
+            str(ckpt),
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["total"] == 1
+    assert payload["rows"][0]["puzzle_id"] == "puz-closed-001"
