@@ -14,7 +14,7 @@ the `CardVectors` protocol and owns its own task-specific projection head.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, override
+from typing import TYPE_CHECKING, Protocol, Self, override
 
 import numpy as np
 import torch
@@ -24,7 +24,7 @@ from torch.nn import functional
 from torch.nn.utils.rnn import PackedSequence
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 
 class _GruCtx(Protocol):
@@ -337,3 +337,40 @@ class PackedProgramEncoder(nn.Module):
     def freeze(self) -> CardTable:
         with torch.no_grad():
             return CardTable(self.encode_catalog())
+
+    def rebind_program(self, program: Tensor) -> Self:
+        tokens_i64 = program.detach().clone().to(dtype=torch.int64)
+        schedule = pack_programs(tokens_i64, padding_idx=self.padding_idx)
+        min_tok = int(tokens_i64.min().item())
+        max_tok = int(tokens_i64.max().item())
+        if min_tok < 0 or max_tok >= self.vocabulary_size:
+            msg = f"program token ids [{min_tok}, {max_tok}] exceed vocabulary_size ({self.vocabulary_size})"
+            raise ValueError(msg)
+        target_device = self.packed_tokens.device
+        self.sizes = schedule.sizes
+        self.register_buffer("program", tokens_i64.to(device=target_device), persistent=False)
+        self.register_buffer("packed_tokens", schedule.packed_tokens.to(device=target_device), persistent=False)
+        self.register_buffer("restore_order", schedule.restore.to(device=target_device), persistent=False)
+        return self
+
+    def rebind_cards(
+        self,
+        card_names: Sequence[str],
+        *,
+        programs: Mapping[str, Sequence[int]] | None = None,
+        vocabulary: Mapping[tuple[int, int], int] | None = None,
+    ) -> Self:
+        """Rebind catalog buffers to `card_names` from `managym` (or explicit `programs`/`vocabulary`).
+
+        Preserves 100% of the trained `token_embedding`, GRU `encoder`, and `norm`
+        weights so a `BeliefNet` or `MatchupPredictor` can evaluate zero-shot on an
+        unseen set.
+        """
+        # Lazy imports keep `jace.cards` free of engine startup overhead and avoid a cards<->data cycle.
+        from jace.data.catalog import engine_cards, program_vocabulary  # noqa: PLC0415
+        from jace.data.programs import program_tokens_for_names  # noqa: PLC0415
+
+        resolved_vocab = program_vocabulary() if vocabulary is None else vocabulary
+        resolved_programs = {card.name: card.program for card in engine_cards()} if programs is None else programs
+        tokens = program_tokens_for_names(card_names, programs=resolved_programs, vocabulary=resolved_vocab)
+        return self.rebind_program(tokens)
