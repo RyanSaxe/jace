@@ -265,6 +265,44 @@ what jace does instead.
   `jace.forks.audit.build_batched_fork_aux_loss` reuses on-policy continuation
   states from counterfactual forks to supply extra WDL value supervision.
 
+- [PaLM: Scaling Language Modeling with Pathways](https://arxiv.org/abs/2204.02311).
+  Chowdhery et al., 2022. Introduces an auxiliary z-loss penalty of
+  `1e-4 * log(Z)^2` on the softmax partition function `Z` to prevent output
+  logit drift during Transformer training.
+
+  In jace, `jace.rl.losses.logit_z_loss` applies this `log(Z)^2` penalty over
+  valid multi-action decisions in `damped_policy_loss` and `ppo_loss` (enabled
+  via `z_loss_coef` alongside the modern policy backbone).
+
+- [Small-scale proxies for large-scale Transformer training instabilities](https://arxiv.org/abs/2309.14322).
+  Wortsman et al., 2023. Reproduces output logit divergence at small scale
+  without weight decay and validates the `1e-4 * log(Z)^2` z-loss across scales.
+
+  In jace, this motivates using `z_loss_coef=1e-4` (opt-in via `--z-loss-coef`,
+  defaulting to `0.0` for legacy parity) to keep policy logits bounded during
+  self-play training.
+
+## Policy backbone
+
+- [GLU Variants Improve Transformer](https://arxiv.org/abs/2002.05202).
+  Shazeer, 2020. Replacing a Transformer's ReLU or GELU feed-forward block with
+  a Swish-gated linear unit (SwiGLU) improves quality at matched parameter and
+  compute budgets.
+
+  In jace, `PolicyNet` with `backbone="modern"` (`jace.policy.model`) replaces
+  the ReLU MLP in `ObjectAttentionBlock` with `_SwiGLU` using
+  `PolicySpec.effective_feedforward_dim` (roughly `(8/3) * hidden_dim`, rounded
+  to a multiple of 64).
+
+- [Root Mean Square Layer Normalization](https://arxiv.org/abs/1910.07467).
+  Zhang and Sennrich, 2019. Dropping mean re-centering from LayerNorm and
+  normalizing only by the root mean square preserves re-scaling invariance with
+  comparable quality and lower compute overhead.
+
+  In jace, `PolicyNet` with `backbone="modern"` (`jace.policy.model`) uses
+  Pre-LN `nn.RMSNorm` inside `ObjectAttentionBlock`, inside the value head's
+  `_AttentionPool`, and as the trunk's final normalization layer.
+
 ## Imperfect information and opponent modelling
 
 - [Asymmetric Actor Critic for Image-Based Robot Learning](https://arxiv.org/abs/1710.06542).
