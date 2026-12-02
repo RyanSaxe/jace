@@ -117,6 +117,8 @@ def _decode_search_config(raw: object) -> SearchConfigSummary | None:
     horizon_raw = raw.get("horizon")
     belief_raw = raw.get("belief_id")
     tactical_raw = raw.get("tree_tactical_max_plies")
+    skip_raw = raw.get("confidence_skip_prob")
+    alpha_raw = raw.get("prior_alpha")
     return SearchConfigSummary(
         worlds=_req_int(raw, "worlds"),
         horizon=_req_int(raw, "horizon") if horizon_raw is not None else None,
@@ -126,6 +128,8 @@ def _decode_search_config(raw: object) -> SearchConfigSummary | None:
         tree_max_plies=_req_int(raw, "tree_max_plies") if raw.get("tree_max_plies") is not None else 2,
         tree_tactical_max_plies=_req_int(raw, "tree_tactical_max_plies") if tactical_raw is not None else None,
         tree_opp_backup=_decode_tree_backup(raw.get("tree_opp_backup")),
+        confidence_skip_prob=_req_float(raw, "confidence_skip_prob") if skip_raw is not None else None,
+        prior_alpha=_req_float(raw, "prior_alpha") if alpha_raw is not None else 0.0,
     )
 
 

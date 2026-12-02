@@ -46,6 +46,8 @@ class SearchConfigSummary:
     tree_max_plies: int = 2
     tree_tactical_max_plies: int | None = None
     tree_opp_backup: Literal["minimax", "expected"] = "minimax"
+    confidence_skip_prob: float | None = None
+    prior_alpha: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +89,16 @@ class BradleyTerryRating:
     vs_anchor_wr: float | None = None
 
 
-def _tactical_tree_id_suffix(search: SearchConfigSummary, *, belief_part: str) -> str:
+def _search_tuning_suffix(search: SearchConfigSummary) -> str:
+    parts: list[str] = []
+    if search.confidence_skip_prob is not None:
+        parts.append(f",skip{search.confidence_skip_prob:g}")
+    if search.prior_alpha > 0.0:
+        parts.append(f",a{search.prior_alpha:g}")
+    return "".join(parts)
+
+
+def _tactical_tree_id_suffix(search: SearchConfigSummary, *, tail: str) -> str:
     tactical = search.tree_tactical_max_plies
     depth_part = (
         f"d{search.tree_max_plies}-{tactical}"
@@ -95,17 +106,18 @@ def _tactical_tree_id_suffix(search: SearchConfigSummary, *, belief_part: str) -
         else f"d{search.tree_max_plies}"
     )
     backup_part = f",{search.tree_opp_backup}" if search.tree_opp_backup != "minimax" else ""
-    return f"[tree:w{search.worlds},m{search.tree_branch_width},{depth_part}{backup_part}{belief_part}]"
+    return f"[tree:w{search.worlds},m{search.tree_branch_width},{depth_part}{backup_part}{tail}]"
 
 
 def player_id_for(model: str, search: SearchConfigSummary | None) -> str:
     if search is None:
         return model
     belief_part = f",{search.belief_id}" if search.belief_id else ""
+    tail = f"{_search_tuning_suffix(search)}{belief_part}"
     if search.search_mode == "tactical_tree":
-        return f"{model}{_tactical_tree_id_suffix(search, belief_part=belief_part)}"
+        return f"{model}{_tactical_tree_id_suffix(search, tail=tail)}"
     horizon_part = f"h{search.horizon}" if search.horizon is not None else "full"
-    return f"{model}[search:w{search.worlds},{horizon_part}{belief_part}]"
+    return f"{model}[search:w{search.worlds},{horizon_part}{tail}]"
 
 
 def _resolve_anchor(

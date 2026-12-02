@@ -577,3 +577,92 @@ def test_tactical_tree_player_registry_and_arena_cli_vs_rollout(tmp_path: Path) 
     assert rec.search_config_b == expected_b
     assert player_id_for("Stage2B", rec.search_config_a) == "Stage2B[tree:w2,m3,d2-4,prior-only]"
     assert player_id_for("Stage2B", rec.search_config_b) == "Stage2B[search:w2,h1,prior-only]"
+
+
+def test_arena_cli_confidence_skip_and_prior_alpha_wiring(tmp_path: Path) -> None:
+    agent, obs_space = build_agent(hidden_dim=16, attention_layers=1, bucketed_shapes=True, live_tokens=False)
+    agent.eval()
+    ckpt_path = tmp_path / "tiny-policy.safetensors"
+    save_policy(agent, obs_space, path=ckpt_path)
+
+    spec = resolve_search_player_spec(
+        ckpt_path,
+        worlds=2,
+        horizon_plies=None,
+        belief_id="prior-only",
+        runs_dir=tmp_path,
+        format_id="elemental-gated-test",
+        search_mode="tactical_tree",
+        confidence_skip_prob=0.85,
+        prior_alpha=0.05,
+    )
+    assert spec.search.confidence_skip_prob == pytest.approx(0.85)
+    assert spec.search.prior_alpha == pytest.approx(0.05)
+
+    rc = search_arena_main(
+        [
+            "match",
+            "--runs-dir",
+            str(tmp_path),
+            "--format",
+            "elemental-gated-cli",
+            "--model-a",
+            str(ckpt_path),
+            "--model-b",
+            str(ckpt_path),
+            "--deals",
+            "1",
+            "--seed",
+            "37",
+            "--num-workers",
+            "1",
+            "--search-worlds",
+            "2",
+            "--search-mode",
+            "tactical_tree",
+            "--tree-branch-width",
+            "3",
+            "--tree-max-plies",
+            "2",
+            "--confidence-skip-prob",
+            "0.85",
+            "--prior-alpha",
+            "0.05",
+            "--belief-prior-only",
+            "--search-worlds-b",
+            "2",
+            "--search-mode-b",
+            "rollout",
+            "--horizon-b",
+            "1",
+            "--confidence-skip-prob-b",
+            "0.9",
+            "--prior-alpha-b",
+            "0.02",
+            "--belief-prior-only-b",
+        ]
+    )
+    assert rc == 0
+    records = load_match_records(ledger_path_for(tmp_path), format_id="elemental-gated-cli")
+    assert len(records) == 1
+    rec = records[0]
+    assert rec.search_config_a == SearchConfigSummary(
+        worlds=2,
+        horizon=None,
+        belief_id="prior-only",
+        search_mode="tactical_tree",
+        tree_branch_width=3,
+        tree_max_plies=2,
+        confidence_skip_prob=0.85,
+        prior_alpha=0.05,
+    )
+    assert rec.search_config_b == SearchConfigSummary(
+        worlds=2,
+        horizon=1,
+        belief_id="prior-only",
+        search_mode="rollout",
+        confidence_skip_prob=0.9,
+        prior_alpha=0.02,
+    )
+    assert player_id_for("Stage2B", rec.search_config_a) == "Stage2B[tree:w2,m3,d2,skip0.85,a0.05,prior-only]"
+    assert player_id_for("Stage2B", rec.search_config_b) == "Stage2B[search:w2,h1,skip0.9,a0.02,prior-only]"
