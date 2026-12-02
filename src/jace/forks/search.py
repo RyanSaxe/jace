@@ -1,8 +1,10 @@
-"""Belief-conditioned local rollout search and opponent-world sampling.
+"""Belief-conditioned local search (rollout and tactical tree) and world sampling.
 
 Samples opponent hidden hands from public-observation `BeliefState`
-distributions and evaluates legal root actions across paired CRN worlds in one
-wide batched forward pass per ply.
+distributions and evaluates legal root actions across paired CRN worlds either
+via batched truncated rollouts (`search_mode="rollout"`, default) or 2-to-4 ply
+batched minimax / expected-reply tactical combat/stack trees
+(`search_mode="tactical_tree"`).
 
 Uses `managym 0.2.7` viewer-safe decklist hypothesis and hand materialization:
 on closed-decklist games, `_materialize_world` builds a format-legal proposed
@@ -21,7 +23,7 @@ from __future__ import annotations
 import random
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import managym
 import torch
@@ -45,6 +47,12 @@ from jace.forks._search_select import (
     _select_action,
     _should_expand_probe,
 )
+from jace.forks._tactical_tree import (
+    TacticalTreeConfig,
+    TreeBackupMode,
+    evaluate_tactical_tree_worlds,
+    top_action_indices,
+)
 from jace.forks._worlds import extract_revealed_hand_cards, materialize_world
 from jace.forks.batch import (
     batched_eval,
@@ -61,9 +69,13 @@ if TYPE_CHECKING:
 
     from jace.policy import ObservationSpec, PolicyScope
 
+type SearchMode = Literal["rollout", "tactical_tree"]
+
 __all__ = (
     "SearchConfig",
+    "SearchMode",
     "SearchResult",
+    "TreeBackupMode",
     "build_belief_from_obs",
     "extract_public_belief_inputs",
     "extract_revealed_hand_cards",
@@ -96,6 +108,11 @@ class SearchConfig:
     probe_worlds: int = 0
     probe_expand_confidence: float = 0.90
     probe_expand_margin: float = 0.0
+    search_mode: SearchMode = "rollout"
+    tree_branch_width: int = 4
+    tree_max_plies: int = 2
+    tree_tactical_max_plies: int | None = None
+    tree_opp_backup: TreeBackupMode = "minimax"
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +368,96 @@ def format_pin_materialization_warnings(unmaterialized_pins: set[str]) -> tuple[
     return (f"{prefix}: {names}.",)
 
 
+def _validate_search_config(config: SearchConfig) -> None:
+    if config.search_mode not in {"rollout", "tactical_tree"}:
+        msg = f"unsupported search_mode {config.search_mode!r}; expected 'rollout' or 'tactical_tree'"
+        raise ValueError(msg)
+    if config.search_mode != "tactical_tree":
+        return
+    if config.tree_branch_width < 1 or config.tree_max_plies < 1:
+        msg = "tactical_tree requires tree_branch_width >= 1 and tree_max_plies >= 1"
+        raise ValueError(msg)
+    if config.tree_tactical_max_plies is not None and config.tree_tactical_max_plies < config.tree_max_plies:
+        msg = "tree_tactical_max_plies must be >= tree_max_plies"
+        raise ValueError(msg)
+    if config.tree_opp_backup not in {"minimax", "expected"}:
+        msg = f"unsupported tree_opp_backup {config.tree_opp_backup!r}; expected 'minimax' or 'expected'"
+        raise ValueError(msg)
+
+
+def _evaluate_worlds_chunk(
+    worlds: Sequence[managym.Env],
+    *,
+    n_act: int,
+    priors: Sequence[float],
+    hero: int,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
+    config: SearchConfig,
+    seed: int,
+    offset: int,
+    per_act: list[list[float]],
+) -> None:
+    if config.search_mode == "tactical_tree":
+        tree_cfg = TacticalTreeConfig(
+            branch_width=config.tree_branch_width,
+            max_plies=config.tree_max_plies,
+            tactical_max_plies=config.tree_tactical_max_plies,
+            opp_backup=config.tree_opp_backup,
+        )
+
+        def _eval_batch(obs_list: Sequence[managym.Observation]) -> tuple[list[tuple[float, ...]], list[float]]:
+            probs_b, vals_b, _ = batched_eval(scope, obs_space=obs_space, observations=obs_list)
+            return probs_b, vals_b
+
+        _, tree_scores = evaluate_tactical_tree_worlds(
+            worlds,
+            root_priors=priors,
+            hero_seat=hero,
+            eval_fn=_eval_batch,
+            config=tree_cfg,
+            seed=seed,
+            world_offset=offset,
+        )
+        for act, scores in tree_scores.items():
+            per_act[act].extend(scores)
+        return
+    branches = _spawn_branches(worlds, num_actions=n_act, hero_idx=hero, seed=seed, world_offset=offset)
+    _step_branches(branches, scope=scope, obs_space=obs_space, config=config)
+    for b in branches:
+        if not b.failed:
+            per_act[b.action_idx].append(terminal_score(b.env, hero_idx=hero, leaf_value=b.leaf_value))
+
+
+def _summarize_and_select(
+    per_act: Sequence[Sequence[float]],
+    *,
+    priors: Sequence[float],
+    expanded_actions: Sequence[int] | None,
+    config: SearchConfig,
+    seed: int,
+) -> tuple[int, tuple[float, ...], tuple[tuple[float, float], ...]]:
+    if expanded_actions is None:
+        stats = [_action_stats(s) for s in per_act]
+        vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
+        chosen = _select_action(
+            vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
+        )
+        return chosen, vals, ci95
+    expanded_set = set(expanded_actions)
+    stats = [_action_stats(s) if idx in expanded_set else (0.0, (0.0, 1.0)) for idx, s in enumerate(per_act)]
+    vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
+    candidates = sorted(expanded_actions)
+    local_idx = _select_action(
+        [vals[idx] for idx in candidates],
+        priors=[priors[idx] for idx in candidates],
+        temperature=config.temperature,
+        seed=seed,
+        prior_alpha=config.prior_alpha,
+    )
+    return candidates[local_idx], vals, ci95
+
+
 def run_local_search(
     env: managym.Env,
     obs: managym.Observation,
@@ -365,22 +472,27 @@ def run_local_search(
     overrides: BeliefOverride | None = None,
     already_projected: bool = False,
 ) -> SearchResult:
+    _validate_search_config(config)
     t0 = time.perf_counter()
     n_act = len(obs.action_space.actions)
+    reported_horizon = config.tree_max_plies if config.search_mode == "tactical_tree" else config.horizon_plies
     probs_list, _, _ = batched_eval(scope, obs_space=obs_space, observations=[obs])
     priors = probs_list[0] if probs_list and probs_list[0] else tuple([1.0 / max(1, n_act)] * n_act)
     conf_skip = config.confidence_skip_prob is not None and bool(priors) and max(priors) >= config.confidence_skip_prob
     if n_act <= 1 or config.worlds <= 0 or conf_skip:
         best_prior = max(range(n_act), key=lambda i: priors[i]) if n_act > 0 else 0
         ms = (time.perf_counter() - t0) * 1000.0
-        return SearchResult(
-            best_prior, (0.5,) * n_act, ((0.0, 1.0),) * n_act, tuple(priors), 0, config.horizon_plies, ms
-        )
+        return SearchResult(best_prior, (0.5,) * n_act, ((0.0, 1.0),) * n_act, tuple(priors), 0, reported_horizon, ms)
     hero, opp = int(obs.agent.player_index), int(obs.opponent.player_index)
     known_hand = extract_revealed_hand_cards(obs, hero_seat=hero)
     eff_overrides = _merge_revealed_hand_override(obs, hero_seat=hero, overrides=overrides)
     proj_done, unmaterialized_pins = already_projected and not known_hand, set()
     per_act: list[list[float]] = [[] for _ in range(n_act)]
+    expanded_actions = (
+        top_action_indices(priors, branch_width=config.tree_branch_width)
+        if config.search_mode == "tactical_tree"
+        else None
+    )
 
     def _run_chunk(k: int, offset: int) -> int:
         worlds = sample_opponent_worlds(
@@ -396,19 +508,24 @@ def run_local_search(
             unmaterialized_pins=unmaterialized_pins,
             world_offset=offset,
         )
-        branches = _spawn_branches(worlds, num_actions=n_act, hero_idx=hero, seed=seed, world_offset=offset)
-        _step_branches(branches, scope=scope, obs_space=obs_space, config=config)
-        for b in branches:
-            if not b.failed:
-                per_act[b.action_idx].append(terminal_score(b.env, hero_idx=hero, leaf_value=b.leaf_value))
+        _evaluate_worlds_chunk(
+            worlds,
+            n_act=n_act,
+            priors=priors,
+            hero=hero,
+            scope=scope,
+            obs_space=obs_space,
+            config=config,
+            seed=seed,
+            offset=offset,
+            per_act=per_act,
+        )
         return len(worlds)
 
     first_k = config.probe_worlds if 0 < config.probe_worlds < config.worlds else config.worlds
     total_worlds = _run_chunk(first_k, 0)
-    stats = [_action_stats(s) for s in per_act]
-    vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
-    chosen = _select_action(
-        vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
+    chosen, vals, ci95 = _summarize_and_select(
+        per_act, priors=priors, expanded_actions=expanded_actions, config=config, seed=seed
     )
     if first_k < config.worlds and _should_expand_probe(
         vals,
@@ -418,11 +535,9 @@ def run_local_search(
         expand_margin=config.probe_expand_margin,
     ):
         total_worlds += _run_chunk(config.worlds - first_k, first_k)
-        stats = [_action_stats(s) for s in per_act]
-        vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
-        chosen = _select_action(
-            vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
+        chosen, vals, ci95 = _summarize_and_select(
+            per_act, priors=priors, expanded_actions=expanded_actions, config=config, seed=seed
         )
     ms = (time.perf_counter() - t0) * 1000.0
     warnings = format_pin_materialization_warnings(unmaterialized_pins)
-    return SearchResult(chosen, vals, ci95, tuple(priors), total_worlds, config.horizon_plies, ms, warnings)
+    return SearchResult(chosen, vals, ci95, tuple(priors), total_worlds, reported_horizon, ms, warnings)

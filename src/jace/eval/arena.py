@@ -20,7 +20,7 @@ import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.deals import Deal, build_deals, build_human_deals, wilson_interval
@@ -90,6 +90,24 @@ def _req_float(raw: dict[str, object], key: str) -> float:
     return float(val)
 
 
+def _decode_search_mode(raw: object) -> Literal["rollout", "tactical_tree"]:
+    if raw is None or raw == "rollout":
+        return "rollout"
+    if raw == "tactical_tree":
+        return "tactical_tree"
+    msg = f"invalid search_mode {raw!r}; expected 'rollout' or 'tactical_tree'"
+    raise ValueError(msg)
+
+
+def _decode_tree_backup(raw: object) -> Literal["minimax", "expected"]:
+    if raw is None or raw == "minimax":
+        return "minimax"
+    if raw == "expected":
+        return "expected"
+    msg = f"invalid tree_opp_backup {raw!r}; expected 'minimax' or 'expected'"
+    raise ValueError(msg)
+
+
 def _decode_search_config(raw: object) -> SearchConfigSummary | None:
     if raw is None:
         return None
@@ -98,10 +116,16 @@ def _decode_search_config(raw: object) -> SearchConfigSummary | None:
         raise TypeError(msg)
     horizon_raw = raw.get("horizon")
     belief_raw = raw.get("belief_id")
+    tactical_raw = raw.get("tree_tactical_max_plies")
     return SearchConfigSummary(
         worlds=_req_int(raw, "worlds"),
         horizon=_req_int(raw, "horizon") if horizon_raw is not None else None,
         belief_id=str(belief_raw) if belief_raw is not None else None,
+        search_mode=_decode_search_mode(raw.get("search_mode")),
+        tree_branch_width=_req_int(raw, "tree_branch_width") if raw.get("tree_branch_width") is not None else 4,
+        tree_max_plies=_req_int(raw, "tree_max_plies") if raw.get("tree_max_plies") is not None else 2,
+        tree_tactical_max_plies=_req_int(raw, "tree_tactical_max_plies") if tactical_raw is not None else None,
+        tree_opp_backup=_decode_tree_backup(raw.get("tree_opp_backup")),
     )
 
 

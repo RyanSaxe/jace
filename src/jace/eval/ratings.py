@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -41,6 +41,11 @@ class SearchConfigSummary:
     worlds: int
     horizon: int | None
     belief_id: str | None = None
+    search_mode: Literal["rollout", "tactical_tree"] = "rollout"
+    tree_branch_width: int = 4
+    tree_max_plies: int = 2
+    tree_tactical_max_plies: int | None = None
+    tree_opp_backup: Literal["minimax", "expected"] = "minimax"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,11 +87,24 @@ class BradleyTerryRating:
     vs_anchor_wr: float | None = None
 
 
+def _tactical_tree_id_suffix(search: SearchConfigSummary, *, belief_part: str) -> str:
+    tactical = search.tree_tactical_max_plies
+    depth_part = (
+        f"d{search.tree_max_plies}-{tactical}"
+        if tactical is not None and tactical > search.tree_max_plies
+        else f"d{search.tree_max_plies}"
+    )
+    backup_part = f",{search.tree_opp_backup}" if search.tree_opp_backup != "minimax" else ""
+    return f"[tree:w{search.worlds},m{search.tree_branch_width},{depth_part}{backup_part}{belief_part}]"
+
+
 def player_id_for(model: str, search: SearchConfigSummary | None) -> str:
     if search is None:
         return model
-    horizon_part = f"h{search.horizon}" if search.horizon is not None else "full"
     belief_part = f",{search.belief_id}" if search.belief_id else ""
+    if search.search_mode == "tactical_tree":
+        return f"{model}{_tactical_tree_id_suffix(search, belief_part=belief_part)}"
+    horizon_part = f"h{search.horizon}" if search.horizon is not None else "full"
     return f"{model}[search:w{search.worlds},{horizon_part}{belief_part}]"
 
 

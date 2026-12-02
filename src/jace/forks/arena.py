@@ -1,10 +1,12 @@
 """Search-aware Arena player, parallel search match runner, and world-budget sweep CLI.
 
 Lives in `jace.forks` above `jace.eval` so all imports flow strictly downward:
-wraps `jace.forks.search.run_local_search` into `SearchPlayer`, runs timed
+wraps `jace.forks.search.run_local_search` (both rollout and tactical combat/stack
+tree search) into `SearchPlayer` implementing `PlayerHandle`, exposes
+`make_search_player_factory` for `jace.eval.players.register_player`, runs timed
 paired-deal matches across spawned worker processes, delegates ledger recording
 to `jace.eval.arena.run_arena_match(..., deal_runner=...)`, and exposes a CLI
-(`python -m jace.forks.arena match --search-worlds 8,16,32,64 ...`).
+(`python -m jace.forks.arena match --search-worlds 8,16 --search-mode tactical_tree ...`).
 """
 
 from __future__ import annotations
@@ -35,11 +37,13 @@ from jace.belief import (
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.arena import ArenaMatchRecord, SearchConfigSummary, run_arena_match
 from jace.eval.parallel import PairedDealResult
-from jace.eval.players import PlayerHandle, PlayerSpec, open_player
+from jace.eval.players import PlayerFactory, PlayerHandle, PlayerSpec, open_player
 from jace.forks.batch import engine_error_types
 from jace.forks.search import (
     SearchConfig,
+    SearchMode,
     SearchResult,
+    TreeBackupMode,
     build_belief_from_obs,
     extract_public_belief_inputs,
     run_local_search,
@@ -47,7 +51,7 @@ from jace.forks.search import (
 from jace.policy import ObservationSpec, PolicyNet, PolicyScope, load_policy
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from jace.eval.deals import Deal
 
@@ -56,6 +60,7 @@ __all__ = (
     "SearchPlayerSpec",
     "fit_arena_format_prior",
     "main",
+    "make_search_player_factory",
     "play_search_deals_parallel",
     "resolve_search_player_spec",
     "run_search_arena_match",
@@ -89,10 +94,11 @@ class SearchPlayer:
         config: SearchConfig,
         belief_net: BeliefNet | None = None,
         seed: int = 0,
+        label: str = "SearchPlayer",
     ) -> None:
         self._agent, self._obs_space, self._prior = agent, obs_space, prior
         self._config, self._belief_net, self._backend = config, belief_net, BayesianDeckPoolPrior()
-        self._seed, self._step = seed, 0
+        self._seed, self._step, self._label = seed, 0, label
         self._scope: PolicyScope | None = None
         self._history = BeliefHistoryBuffer(len(prior.card_names))
         self._last_turn = -1
@@ -110,8 +116,35 @@ class SearchPlayer:
             self._scope = None
 
     @property
+    def label(self) -> str:
+        return self._label
+
+    @property
     def needs_decision_memory(self) -> bool:
         return self._obs_space.max_decision_records > 0
+
+    def select_action(self, obs: managym.Observation, *, env: managym.Env | None = None) -> int:
+        if env is None:
+            msg = "SearchPlayer.select_action requires env=managym.Env"
+            raise ValueError(msg)
+        return self.choose(env, obs)[0]
+
+    def evaluate(
+        self,
+        obs: managym.Observation,
+        *,
+        env: managym.Env | None = None,
+    ) -> tuple[list[float], dict[str, float] | None]:
+        if env is None:
+            msg = "SearchPlayer.evaluate requires env=managym.Env"
+            raise ValueError(msg)
+        chosen, _ = self.choose(env, obs)
+        count = len(obs.action_space.actions)
+        if count <= 0:
+            return [], None
+        probs = [0.0] * count
+        probs[chosen] = 1.0
+        return probs, None
 
     def choose(self, env: managym.Env, obs: managym.Observation) -> tuple[int, SearchResult]:
         if self._scope is None:
@@ -210,6 +243,11 @@ def resolve_search_player_spec(
     decks_path: Path | None = None,
     deals: Sequence[Deal] = (),
     device: str = "cpu",
+    search_mode: SearchMode = "rollout",
+    tree_branch_width: int = 4,
+    tree_max_plies: int = 2,
+    tree_tactical_max_plies: int | None = None,
+    tree_opp_backup: TreeBackupMode = "minimax",
 ) -> SearchPlayerSpec:
     if spec in {"heuristic", "random"} or not isinstance(spec, (Path, tuple)):
         msg = f"Search requires a policy checkpoint, not {spec!r}"
@@ -218,30 +256,51 @@ def resolve_search_player_spec(
     prior, net_p, prior_only = _resolve_belief(
         runs_dir, format_id=format_id, belief_id=belief_id, decks_path=decks_path, deals=deals
     )
-    cfg = SearchConfig(worlds=worlds, horizon_plies=horizon_plies, prior_only=prior_only)
+    cfg = SearchConfig(
+        worlds=worlds,
+        horizon_plies=horizon_plies,
+        prior_only=prior_only,
+        search_mode=search_mode,
+        tree_branch_width=tree_branch_width,
+        tree_max_plies=tree_max_plies,
+        tree_tactical_max_plies=tree_tactical_max_plies,
+        tree_opp_backup=tree_opp_backup,
+    )
     return SearchPlayerSpec(ckpt, cfg, prior, net_p, device=device)
 
 
+def make_search_player_factory(spec: SearchPlayerSpec, *, label: str | None = None) -> PlayerFactory:
+    player_label = label or spec.checkpoint.stem
+
+    @contextlib.contextmanager
+    def _open(*, seed: int = 0, deterministic: bool = True) -> Generator[PlayerHandle]:
+        _ = deterministic
+        policy, obs_spec = load_policy(spec.checkpoint, bucketed_shapes=True)
+        policy.eval()
+        if spec.device != "cpu":
+            policy = policy.to(spec.device)
+        net = load_belief_net(spec.belief_net_path) if spec.belief_net_path is not None else None
+        with SearchPlayer(
+            policy, obs_spec, prior=spec.prior, config=spec.search, belief_net=net, seed=seed, label=player_label
+        ) as player:
+            yield player
+
+    return _open
+
+
 type ArenaPlayerSpec = PlayerSpec | SearchPlayerSpec
-type _RuntimePlayer = PlayerHandle | SearchPlayer
 
 
 def _enter_arena_player(
     stack: contextlib.ExitStack, spec: ArenaPlayerSpec, *, seed: int, deterministic: bool
-) -> _RuntimePlayer:
+) -> PlayerHandle:
     if not isinstance(spec, SearchPlayerSpec):
         return stack.enter_context(open_player(spec, seed=seed, deterministic=deterministic))
-    policy, obs_spec = load_policy(spec.checkpoint, bucketed_shapes=True)
-    policy.eval()
-    if spec.device != "cpu":
-        policy = policy.to(spec.device)
-    net = load_belief_net(spec.belief_net_path) if spec.belief_net_path is not None else None
-    player = SearchPlayer(policy, obs_spec, prior=spec.prior, config=spec.search, belief_net=net, seed=seed)
-    return stack.enter_context(player)
+    return stack.enter_context(make_search_player_factory(spec)(seed=seed, deterministic=deterministic))
 
 
 def _play_leg(
-    deal: Deal, *, seat0: _RuntimePlayer, seat1: _RuntimePlayer, t0: _Timer, t1: _Timer, max_actions: int
+    deal: Deal, *, seat0: PlayerHandle, seat1: PlayerHandle, t0: _Timer, t1: _Timer, max_actions: int
 ) -> tuple[int | None, int, int]:
     use_mem = seat0.needs_decision_memory or seat1.needs_decision_memory
     env = managym.Env(seed=deal.seed, skip_trivial=True, decision_memory=use_mem)
@@ -252,7 +311,7 @@ def _play_leg(
         while not term and not trunc and decisions < max_actions:
             actor, timer = (seat0, t0) if env.current_agent_index() == 0 else (seat1, t1)
             start = time.perf_counter()
-            act = actor.choose(env, obs)[0] if isinstance(actor, SearchPlayer) else actor.select_action(obs, env=env)
+            act = actor.select_action(obs, env=env)
             timer.ms, timer.count = timer.ms + (time.perf_counter() - start) * 1000.0, timer.count + 1
             obs, _, term, trunc, _ = env.step(act)
             decisions, turns = decisions + 1, max(turns, int(obs.turn.turn_number))
@@ -263,7 +322,7 @@ def _play_leg(
 
 
 def _play_deal(
-    idx: int, deal: Deal, *, player_a: _RuntimePlayer, player_b: _RuntimePlayer, max_actions: int
+    idx: int, deal: Deal, *, player_a: PlayerHandle, player_b: PlayerHandle, max_actions: int
 ) -> PairedDealResult:
     ta, tb = _Timer(), _Timer()
     wins = losses = draws = tot_dec = tot_turns = 0
@@ -310,6 +369,36 @@ def play_search_deals_parallel(
     return sorted(combined, key=lambda item: item.deal_index)
 
 
+def _resolve_arena_player(
+    spec: PlayerSpec,
+    summary: SearchConfigSummary | None,
+    *,
+    runs_dir: Path,
+    format_id: str,
+    decks_path: Path | None,
+    deals: Sequence[Deal],
+    device: str,
+) -> ArenaPlayerSpec:
+    if summary is None:
+        return spec
+    return resolve_search_player_spec(
+        spec,
+        worlds=summary.worlds,
+        horizon_plies=summary.horizon,
+        belief_id=summary.belief_id,
+        runs_dir=runs_dir,
+        format_id=format_id,
+        decks_path=decks_path,
+        deals=deals,
+        device=device,
+        search_mode=summary.search_mode,
+        tree_branch_width=summary.tree_branch_width,
+        tree_max_plies=summary.tree_max_plies,
+        tree_tactical_max_plies=summary.tree_tactical_max_plies,
+        tree_opp_backup=summary.tree_opp_backup,
+    )
+
+
 def run_search_arena_match(
     runs_dir: Path,
     *,
@@ -335,35 +424,23 @@ def run_search_arena_match(
     )
 
     def _run_deals(spec_a: PlayerSpec, spec_b: PlayerSpec, deal_list: Sequence[Deal]) -> list[PairedDealResult]:  # noqa: PLR0917 -- matches DealRunner callback signature
-        arena_a: ArenaPlayerSpec = (
-            resolve_search_player_spec(
-                spec_a,
-                worlds=search_config_a.worlds,
-                horizon_plies=search_config_a.horizon,
-                belief_id=search_config_a.belief_id,
-                runs_dir=runs_dir,
-                format_id=format_id,
-                decks_path=resolved_decks,
-                deals=deal_list,
-                device=device,
-            )
-            if search_config_a is not None
-            else spec_a
+        arena_a = _resolve_arena_player(
+            spec_a,
+            search_config_a,
+            runs_dir=runs_dir,
+            format_id=format_id,
+            decks_path=resolved_decks,
+            deals=deal_list,
+            device=device,
         )
-        arena_b: ArenaPlayerSpec = (
-            resolve_search_player_spec(
-                spec_b,
-                worlds=search_config_b.worlds,
-                horizon_plies=search_config_b.horizon,
-                belief_id=search_config_b.belief_id,
-                runs_dir=runs_dir,
-                format_id=format_id,
-                decks_path=resolved_decks,
-                deals=deal_list,
-                device=device,
-            )
-            if search_config_b is not None
-            else spec_b
+        arena_b = _resolve_arena_player(
+            spec_b,
+            search_config_b,
+            runs_dir=runs_dir,
+            format_id=format_id,
+            decks_path=resolved_decks,
+            deals=deal_list,
+            device=device,
         )
         return play_search_deals_parallel(
             arena_a,
@@ -400,7 +477,35 @@ def _parse_search_configs(args: argparse.Namespace) -> list[SearchConfigSummary 
         return [None]
     belief_id = "prior-only" if args.belief_prior_only else args.belief_id
     worlds_list = [int(part.strip()) for part in str(args.search_worlds).split(",") if part.strip()]
-    return [SearchConfigSummary(worlds=worlds, horizon=args.horizon, belief_id=belief_id) for worlds in worlds_list]
+    return [
+        SearchConfigSummary(
+            worlds=worlds,
+            horizon=args.horizon,
+            belief_id=belief_id,
+            search_mode=args.search_mode,
+            tree_branch_width=args.tree_branch_width,
+            tree_max_plies=args.tree_max_plies,
+            tree_tactical_max_plies=args.tree_tactical_max_plies,
+            tree_opp_backup=args.tree_opp_backup,
+        )
+        for worlds in worlds_list
+    ]
+
+
+def _parse_search_config_b(args: argparse.Namespace) -> SearchConfigSummary | None:
+    if args.search_worlds_b is None:
+        return None
+    belief_id = "prior-only" if args.belief_prior_only_b else args.belief_id_b
+    return SearchConfigSummary(
+        worlds=int(args.search_worlds_b),
+        horizon=args.horizon_b,
+        belief_id=belief_id,
+        search_mode=args.search_mode_b,
+        tree_branch_width=args.tree_branch_width_b,
+        tree_max_plies=args.tree_max_plies_b,
+        tree_tactical_max_plies=args.tree_tactical_max_plies_b,
+        tree_opp_backup=args.tree_opp_backup_b,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -416,10 +521,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--num-workers", type=int, default=8)
     p_match.add_argument("--decks-path", default=None)
     p_match.add_argument("--search-worlds", default=None)
+    p_match.add_argument("--search-mode", choices=("rollout", "tactical_tree"), default="rollout")
     p_match.add_argument("--horizon", type=int, default=None)
+    p_match.add_argument("--tree-branch-width", type=int, default=4)
+    p_match.add_argument("--tree-max-plies", type=int, default=2)
+    p_match.add_argument("--tree-tactical-max-plies", type=int, default=None)
+    p_match.add_argument("--tree-opp-backup", choices=("minimax", "expected"), default="minimax")
     p_match.add_argument("--belief-id", default=None)
     p_match.add_argument("--no-search", action="store_true")
     p_match.add_argument("--belief-prior-only", action="store_true")
+    p_match.add_argument("--search-worlds-b", type=int, default=None)
+    p_match.add_argument("--search-mode-b", choices=("rollout", "tactical_tree"), default="rollout")
+    p_match.add_argument("--horizon-b", type=int, default=None)
+    p_match.add_argument("--tree-branch-width-b", type=int, default=4)
+    p_match.add_argument("--tree-max-plies-b", type=int, default=2)
+    p_match.add_argument("--tree-tactical-max-plies-b", type=int, default=None)
+    p_match.add_argument("--tree-opp-backup-b", choices=("minimax", "expected"), default="minimax")
+    p_match.add_argument("--belief-id-b", default=None)
+    p_match.add_argument("--belief-prior-only-b", action="store_true")
     p_match.add_argument("--device", default="cpu")
     return parser
 
@@ -427,6 +546,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     configs = _parse_search_configs(args)
+    config_b = _parse_search_config_b(args)
     records = [
         run_search_arena_match(
             Path(args.runs_dir),
@@ -438,6 +558,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             num_workers=args.num_workers,
             decks_path=Path(args.decks_path) if args.decks_path else None,
             search_config_a=cfg,
+            search_config_b=config_b,
             device=args.device,
         )
         for cfg in configs
