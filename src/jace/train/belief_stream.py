@@ -28,6 +28,7 @@ from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
     BayesianDeckPoolPrior,
     BeliefHistoryBuffer,
+    BeliefHistorySnapshot,
     BeliefNet,
     DeckScorer,
     FormatPrior,
@@ -40,7 +41,7 @@ from jace.belief import (
 )
 from jace.forks.batch import _safe_encode_one, engine_error_types
 from jace.forks.collect import concat_observation_batches
-from jace.forks.search import extract_public_belief_inputs
+from jace.forks.search import extract_public_belief_inputs, extract_public_zone_tokens
 from jace.policy import move_to_device
 from jace.storage.gameplay import RunLayout, append_metric
 from jace.train._belief_data import BeliefDataset, collect_belief_dataset, deck_count_vector
@@ -68,8 +69,9 @@ __all__ = (
     "open_belief_stream_trainer",
 )
 
-type _HistorySnap = tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]
-type _SampledStep = tuple[Tensor, Tensor, int, int, Tensor, Tensor, _HistorySnap, managym.ObservationBatch | None]
+type _SampledStep = tuple[
+    Tensor, Tensor, int, int, Tensor, Tensor, BeliefHistorySnapshot, managym.ObservationBatch | None
+]
 
 _BASIC_LANDS = frozenset({"Plains", "Island", "Swamp", "Mountain", "Forest"})
 _NUM_PLAYERS = 2
@@ -197,7 +199,7 @@ class _StreamRow:
     lib_size: int
     target_deck: Tensor
     target_hand: Tensor
-    history: _HistorySnap
+    history: BeliefHistorySnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,8 +291,13 @@ def _step_replay_samples(
         acting = int(obs.agent.player_index)
         opp = 1 - acting
         revealed, signals, hand_sz, lib_sz = extract_public_belief_inputs(obs, card_names=card_names, hero_seat=acting)
+        public_zones = extract_public_zone_tokens(obs, card_names=card_names, hero_seat=acting, name_to_idx=name_to_idx)
         buffers[acting].record_step(
-            revealed_counts=revealed, gameplay_signals=signals, opp_hand_size=hand_sz, opp_library_size=lib_sz
+            revealed_counts=revealed,
+            gameplay_signals=signals,
+            opp_hand_size=hand_sz,
+            opp_library_size=lib_sz,
+            public_zones=public_zones,
         )
         opp_hand_sz = int(obs.opponent.zone_counts[int(ZoneEnum.HAND)])
         if opp_hand_sz > 0 and step_idx % sample_stride == 0:

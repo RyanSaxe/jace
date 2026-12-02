@@ -36,6 +36,7 @@ from jace.forks.search import (
     SearchResult,
     build_belief_from_obs,
     extract_public_belief_inputs,
+    extract_public_zone_tokens,
     format_pin_materialization_warnings,
     run_local_search,
     sample_opponent_worlds,
@@ -405,11 +406,21 @@ def _build_replay_history(
     seen_obs: list[managym.Observation], *, card_names: tuple[str, ...], acting_seat: int
 ) -> tuple[BeliefHistoryBuffer, int]:
     buf = BeliefHistoryBuffer(len(card_names))
+    name_to_idx = {name: i for i, name in enumerate(card_names)}
     for step_obs in seen_obs:
         if int(step_obs.agent.player_index) != acting_seat:
             continue
         rev_s, sig_s, h_sz, l_sz = extract_public_belief_inputs(step_obs, card_names=card_names, hero_seat=acting_seat)
-        buf.record_step(revealed_counts=rev_s, gameplay_signals=sig_s, opp_hand_size=h_sz, opp_library_size=l_sz)
+        public_zones = extract_public_zone_tokens(
+            step_obs, card_names=card_names, hero_seat=acting_seat, name_to_idx=name_to_idx
+        )
+        buf.record_step(
+            revealed_counts=rev_s,
+            gameplay_signals=sig_s,
+            opp_hand_size=h_sz,
+            opp_library_size=l_sz,
+            public_zones=public_zones,
+        )
     batch = buf.to_batch()
     return buf, int(batch.mask.sum().item())
 

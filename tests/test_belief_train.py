@@ -6,7 +6,14 @@ from pathlib import Path
 import pytest
 import torch
 
-from jace.belief import GAMEPLAY_SIGNAL_DIM, HISTORY_EVENT_DIM, MAX_HISTORY_STEPS, BeliefNet, fit_format_prior
+from jace.belief import (
+    GAMEPLAY_SIGNAL_DIM,
+    HISTORY_EVENT_DIM,
+    MAX_HISTORY_STEPS,
+    BeliefNet,
+    fit_format_prior,
+    load_belief_net,
+)
 from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.deals import build_human_deals
@@ -69,6 +76,38 @@ def test_run_belief_experiment_trains_and_saves_artifacts(tmp_path: Path) -> Non
     belief_val = summary["belief_val"]
     assert isinstance(belief_val, dict)
     assert {"unconditioned_mean_prior", "bayesian_pool_prior", "trained_belief_net"} <= set(belief_val)
+
+
+def test_run_belief_experiment_gru_mode_saves_and_restores_gru_checkpoint(tmp_path: Path) -> None:
+    decks_path = tmp_path / "tiny_decks.pt"
+    _write_tiny_deck_catalog(decks_path)
+    out_dir = tmp_path / "out_gru"
+    summary = run_belief_experiment(
+        BeliefExperimentConfig(
+            decks_path=decks_path,
+            out_dir=out_dir,
+            format_id="tiny-gru",
+            checkpoint=None,
+            train_games=2,
+            val_games=2,
+            collect_workers=1,
+            sample_stride=3,
+            max_actions=60,
+            hidden_dim=16,
+            belief_history_mode="gru",
+            epochs=2,
+            batch_size=16,
+            deck_scorer_epochs=1,
+            device="cpu",
+            seed=29,
+            arena_deals=0,
+        )
+    )
+    assert summary["belief_history_mode"] == "gru"
+    ckpt = out_dir / "belief" / "tiny-gru" / "belief_net.pt"
+    reloaded = load_belief_net(ckpt)
+    assert reloaded.history_mode == "gru"
+    assert reloaded.use_history is True
 
 
 def test_full_data_live_belief_stream_and_policy_aux_memory(tmp_path: Path) -> None:
@@ -141,8 +180,8 @@ def test_worker_collect_packs_constant_tensor_count_shard(tmp_path: Path) -> Non
     catalog = load_human_deck_catalog(decks_path)
     deals = build_human_deals(catalog, split="train", count=3, seed=11, decklists="closed")
 
-    shard_one = _worker_collect((None, deals[:1], catalog.card_names, 11, 60, 2, True))
-    shard_three = _worker_collect((None, deals, catalog.card_names, 11, 60, 2, True))
+    shard_one = _worker_collect((None, deals[:1], catalog.card_names, 11, 60, 2, MAX_HISTORY_STEPS, True))
+    shard_three = _worker_collect((None, deals, catalog.card_names, 11, 60, 2, MAX_HISTORY_STEPS, True))
 
     assert shard_three.turns.numel() > shard_one.turns.numel() > 0
     assert _count_tensors(shard_one) == _count_tensors(shard_three)
@@ -221,7 +260,7 @@ def test_collect_belief_dataset_multiworker_merges_valid_packed_shards(tmp_path:
 
     # Empty worker shards merge cleanly alongside non-empty shards; all-empty raises.
     deals = build_human_deals(catalog, split="train", count=1, seed=19, decklists="closed")
-    non_empty = _worker_collect((None, deals, catalog.card_names, 19, 60, 2, True))
+    non_empty = _worker_collect((None, deals, catalog.card_names, 19, 60, 2, MAX_HISTORY_STEPS, True))
     empty = _pack_shard((), (), num_cards=n_cards)
     merged = _merge_shards((empty, non_empty), prior=prior, seed=19)
     assert merged.turns.numel() == non_empty.turns.numel()

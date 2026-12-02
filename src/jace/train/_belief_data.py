@@ -22,15 +22,17 @@ from managym.enums import ZoneEnum
 
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
+    MAX_HISTORY_STEPS,
     BayesianDeckPoolPrior,
     BeliefHistoryBatch,
     BeliefHistoryBuffer,
+    BeliefHistorySnapshot,
     FormatPrior,
 )
 from jace.collect.decks import HumanDeckCatalog, load_human_deck_catalog
 from jace.eval.deals import Deal, PlayerFn, PolicyPlayer, build_human_deals, heuristic_player
 from jace.forks.batch import engine_error_types
-from jace.forks.search import extract_public_belief_inputs
+from jace.forks.search import extract_public_belief_inputs, extract_public_zone_tokens
 from jace.policy import load_policy
 
 if TYPE_CHECKING:
@@ -48,8 +50,7 @@ __all__ = (
 _LOGGER = logging.getLogger(__name__)
 _PRIOR_CHUNK = 256
 
-type _HistorySnap = tuple[Tensor, Tensor, Tensor]
-type _GameRow = tuple[Tensor, Tensor, int, int, int, Tensor, Tensor, _HistorySnap]
+type _GameRow = tuple[Tensor, Tensor, int, int, int, Tensor, Tensor, BeliefHistorySnapshot]
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +100,7 @@ def _collect_game_rows(
     name_to_idx: dict[str, int],
     max_actions: int,
     sample_stride: int,
+    max_history_steps: int,
     use_mem: bool,
 ) -> tuple[list[_GameRow], tuple[Tensor, Tensor, float] | None]:
     env = managym.Env(seed=deal.seed, skip_trivial=True, decision_memory=use_mem)
@@ -106,7 +108,10 @@ def _collect_game_rows(
         deck_count_vector(deal.deck_a, name_to_idx=name_to_idx),
         deck_count_vector(deal.deck_b, name_to_idx=name_to_idx),
     )
-    buffers = (BeliefHistoryBuffer(len(card_names)), BeliefHistoryBuffer(len(card_names)))
+    buffers = (
+        BeliefHistoryBuffer(len(card_names), max_steps=max_history_steps),
+        BeliefHistoryBuffer(len(card_names), max_steps=max_history_steps),
+    )
     rows: list[_GameRow] = []
     outcome_pair: tuple[Tensor, Tensor, float] | None = None
     try:
@@ -119,19 +124,23 @@ def _collect_game_rows(
             revealed, signals, hand_sz, lib_sz = extract_public_belief_inputs(
                 obs, card_names=card_names, hero_seat=acting
             )
+            public_zones = extract_public_zone_tokens(
+                obs, card_names=card_names, hero_seat=acting, name_to_idx=name_to_idx
+            )
             buffers[acting].record_step(
                 revealed_counts=revealed,
                 gameplay_signals=signals,
                 opp_hand_size=hand_sz,
                 opp_library_size=lib_sz,
+                public_zones=public_zones,
             )
             opp_hand_sz = int(obs.opponent.zone_counts[int(ZoneEnum.HAND)])
             if opp_hand_sz > 0 and step_idx % sample_stride == 0:
                 hand_snap = env.hand_snapshot(opp).cards
                 target_hand = deck_count_vector(hand_snap, name_to_idx=name_to_idx)
                 target_deck = (deck_vecs[opp] - revealed).clamp_min(0.0)
-                # Offline collection never calls record_belief, so skip empty earlier-belief tensors.
-                events, card_ids, mask, *_ = buffers[acting].snapshot_tensors()
+                # Offline collection never calls record_belief, so _pack_shard skips empty earlier-belief tensors.
+                snap = buffers[acting].snapshot_tensors()
                 rows.append(
                     (
                         revealed,
@@ -141,7 +150,7 @@ def _collect_game_rows(
                         int(obs.turn.turn_number),
                         target_deck,
                         target_hand,
-                        (events, card_ids, mask),
+                        snap,
                     )
                 )
             action = int(player(obs))
@@ -153,6 +162,28 @@ def _collect_game_rows(
     except engine_error_types() as exc:
         _LOGGER.warning("belief collector aborted deal seed=%d (%s): %s", deal.seed, type(exc).__name__, exc)
     return rows, outcome_pair
+
+
+def _stack_snapshot_zones(
+    snapshots: Sequence[BeliefHistorySnapshot],
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+    sample = next((s for s in snapshots if s.zone_card_ids is not None), None)
+    if sample is None or sample.zone_card_ids is None:
+        return None, None, None
+    shape = tuple(sample.zone_card_ids.shape)
+    z_cards = torch.stack(
+        [torch.full(shape, -1, dtype=torch.int32) if s.zone_card_ids is None else s.zone_card_ids for s in snapshots],
+        dim=0,
+    )
+    z_ids = torch.stack(
+        [torch.zeros(shape, dtype=torch.uint8) if s.zone_ids is None else s.zone_ids for s in snapshots],
+        dim=0,
+    )
+    z_counts = torch.stack(
+        [torch.zeros(shape, dtype=torch.uint8) if s.zone_counts is None else s.zone_counts for s in snapshots],
+        dim=0,
+    )
+    return z_cards, z_ids, z_counts
 
 
 def _pack_shard(
@@ -169,10 +200,15 @@ def _pack_shard(
         turns = torch.tensor([r[4] for r in rows], dtype=torch.int64)
         target_deck = torch.stack([r[5] for r in rows])
         target_hand = torch.stack([r[6] for r in rows])
+        snaps = [r[7] for r in rows]
+        z_cards, z_ids, z_counts = _stack_snapshot_zones(snaps)
         history: BeliefHistoryBatch | None = BeliefHistoryBatch(
-            events=torch.stack([r[7][0] for r in rows], dim=0),
-            card_ids=torch.stack([r[7][1] for r in rows], dim=0),
-            mask=torch.stack([r[7][2] for r in rows], dim=0),
+            events=torch.stack([s.events for s in snaps], dim=0),
+            card_ids=torch.stack([s.card_ids for s in snaps], dim=0),
+            mask=torch.stack([s.mask for s in snaps], dim=0),
+            zone_card_ids=z_cards,
+            zone_ids=z_ids,
+            zone_counts=z_counts,
         )
     else:
         revealed = torch.zeros((0, num_cards), dtype=torch.float32)
@@ -216,9 +252,9 @@ def _pack_shard(
 
 
 def _worker_collect(
-    args: tuple[Path | None, list[Deal], tuple[str, ...], int, int, int, bool],
+    args: tuple[Path | None, list[Deal], tuple[str, ...], int, int, int, int, bool],
 ) -> _CollectedShard:
-    ckpt_path, deals, card_names, seed, max_actions, sample_stride, deterministic = args
+    ckpt_path, deals, card_names, seed, max_actions, sample_stride, max_history_steps, deterministic = args
     torch.set_num_threads(1)
     name_to_idx = {name: i for i, name in enumerate(card_names)}
     rows_all: list[_GameRow] = []
@@ -243,6 +279,7 @@ def _worker_collect(
                 name_to_idx=name_to_idx,
                 max_actions=max_actions,
                 sample_stride=sample_stride,
+                max_history_steps=max_history_steps,
                 use_mem=use_mem,
             )
             rows_all.extend(rows)
@@ -267,10 +304,21 @@ def _compute_bayesian_priors(revealed_counts: Tensor, prior: FormatPrior) -> Ten
 def _concat_histories(histories: Sequence[BeliefHistoryBatch]) -> BeliefHistoryBatch:
     if len(histories) == 1:
         return histories[0]
+    z_cards_list = [h.zone_card_ids for h in histories if h.zone_card_ids is not None]
+    z_ids_list = [h.zone_ids for h in histories if h.zone_ids is not None]
+    z_counts_list = [h.zone_counts for h in histories if h.zone_counts is not None]
+    has_zones = (
+        len(z_cards_list) == len(histories)
+        and len(z_ids_list) == len(histories)
+        and len(z_counts_list) == len(histories)
+    )
     return BeliefHistoryBatch(
         events=torch.cat([h.events for h in histories], dim=0),
         card_ids=torch.cat([h.card_ids for h in histories], dim=0),
         mask=torch.cat([h.mask for h in histories], dim=0),
+        zone_card_ids=torch.cat(z_cards_list, dim=0) if has_zones else None,
+        zone_ids=torch.cat(z_ids_list, dim=0) if has_zones else None,
+        zone_counts=torch.cat(z_counts_list, dim=0) if has_zones else None,
     )
 
 
@@ -344,6 +392,7 @@ def collect_belief_dataset(
     num_workers: int = 4,
     max_actions: int = 600,
     sample_stride: int = 2,
+    max_history_steps: int = MAX_HISTORY_STEPS,
     deterministic: bool = False,
 ) -> BeliefDataset:
     loaded = catalog if isinstance(catalog, HumanDeckCatalog) else load_human_deck_catalog(catalog)
@@ -354,7 +403,16 @@ def collect_belief_dataset(
     workers = max(1, min(num_workers, len(deals)))
     shards = [[d for i, d in enumerate(deals) if i % workers == r] for r in range(workers)]
     tasks = [
-        (checkpoint, shard, prior.card_names, seed + r * 1009, max_actions, max(1, sample_stride), deterministic)
+        (
+            checkpoint,
+            shard,
+            prior.card_names,
+            seed + r * 1009,
+            max_actions,
+            max(1, sample_stride),
+            max(1, max_history_steps),
+            deterministic,
+        )
         for r, shard in enumerate(shards)
         if shard
     ]
