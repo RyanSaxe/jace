@@ -3,8 +3,8 @@
 Samples opponent hidden hands from public-observation `BeliefState`
 distributions and evaluates legal root actions across paired CRN worlds either
 via batched truncated rollouts (`search_mode="rollout"`, default) or 2-to-4 ply
-batched minimax / expected-reply tactical combat/stack trees
-(`search_mode="tactical_tree"`).
+batched minimax / expected-reply tactical combat/stack trees with optional
+batched leaf rollouts (`search_mode="tactical_tree"`, `tree_leaf_horizon >= 0`).
 
 Uses `managym 0.2.7` viewer-safe decklist hypothesis and hand materialization:
 on closed-decklist games, `_materialize_world` builds a format-legal proposed
@@ -113,6 +113,7 @@ class SearchConfig:
     tree_max_plies: int = 2
     tree_tactical_max_plies: int | None = None
     tree_opp_backup: TreeBackupMode = "minimax"
+    tree_leaf_horizon: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,12 +369,7 @@ def format_pin_materialization_warnings(unmaterialized_pins: set[str]) -> tuple[
     return (f"{prefix}: {names}.",)
 
 
-def _validate_search_config(config: SearchConfig) -> None:
-    if config.search_mode not in {"rollout", "tactical_tree"}:
-        msg = f"unsupported search_mode {config.search_mode!r}; expected 'rollout' or 'tactical_tree'"
-        raise ValueError(msg)
-    if config.search_mode != "tactical_tree":
-        return
+def _validate_tree_config(config: SearchConfig) -> None:
     if config.tree_branch_width < 1 or config.tree_max_plies < 1:
         msg = "tactical_tree requires tree_branch_width >= 1 and tree_max_plies >= 1"
         raise ValueError(msg)
@@ -383,6 +379,17 @@ def _validate_search_config(config: SearchConfig) -> None:
     if config.tree_opp_backup not in {"minimax", "expected"}:
         msg = f"unsupported tree_opp_backup {config.tree_opp_backup!r}; expected 'minimax' or 'expected'"
         raise ValueError(msg)
+
+
+def _validate_search_config(config: SearchConfig) -> None:
+    if config.search_mode not in {"rollout", "tactical_tree"}:
+        msg = f"unsupported search_mode {config.search_mode!r}; expected 'rollout' or 'tactical_tree'"
+        raise ValueError(msg)
+    if config.tree_leaf_horizon < 0:
+        msg = f"tree_leaf_horizon must be >= 0, got {config.tree_leaf_horizon}"
+        raise ValueError(msg)
+    if config.search_mode == "tactical_tree":
+        _validate_tree_config(config)
 
 
 def _evaluate_worlds_chunk(
@@ -404,6 +411,7 @@ def _evaluate_worlds_chunk(
             max_plies=config.tree_max_plies,
             tactical_max_plies=config.tree_tactical_max_plies,
             opp_backup=config.tree_opp_backup,
+            leaf_horizon=config.tree_leaf_horizon,
         )
 
         def _eval_batch(obs_list: Sequence[managym.Observation]) -> tuple[list[tuple[float, ...]], list[float]]:
@@ -475,7 +483,11 @@ def run_local_search(
     _validate_search_config(config)
     t0 = time.perf_counter()
     n_act = len(obs.action_space.actions)
-    reported_horizon = config.tree_max_plies if config.search_mode == "tactical_tree" else config.horizon_plies
+    reported_horizon = (
+        config.tree_max_plies + config.tree_leaf_horizon
+        if config.search_mode == "tactical_tree"
+        else config.horizon_plies
+    )
     probs_list, _, _ = batched_eval(scope, obs_space=obs_space, observations=[obs])
     priors = probs_list[0] if probs_list and probs_list[0] else tuple([1.0 / max(1, n_act)] * n_act)
     conf_skip = config.confidence_skip_prob is not None and bool(priors) and max(priors) >= config.confidence_skip_prob

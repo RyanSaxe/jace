@@ -3,12 +3,15 @@
 Expands the top-`M` actions by policy prior at each decision node across `K`
 sampled opponent worlds, auto-advances single-action forced passes without
 consuming a branching ply, optionally extends depth when combat or the stack is
-active, evaluates all non-terminal leaves in one batched forward pass, and backs
+active, evaluates all non-terminal leaves either directly in one batched forward
+pass (`leaf_horizon=0`) or via batched lockstep policy rollouts of up to
+`leaf_horizon` plies followed by a single batched WDL value-head pass, and backs
 up exact minimax or policy-weighted opponent expectation values to the root.
 """
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, Self
 
@@ -96,11 +99,25 @@ class TacticalTreeConfig:
     tactical_max_plies: int | None = None
     opp_backup: TreeBackupMode = "minimax"
     max_forced_steps: int = 64
+    leaf_horizon: int = 0
+
+    def __post_init__(self) -> None:
+        if self.leaf_horizon < 0:
+            msg = f"leaf_horizon must be >= 0, got {self.leaf_horizon}"
+            raise ValueError(msg)
 
     def effective_tactical_plies(self) -> int:
         if self.tactical_max_plies is None:
             return self.max_plies
         return max(self.max_plies, self.tactical_max_plies)
+
+
+@dataclass(slots=True)
+class _LeafRollout[O: TreeObs]:
+    leaf: TreeNode[O]
+    env: TreeEnv[O]
+    obs: O
+    rng: random.Random
 
 
 @dataclass(slots=True)
@@ -325,6 +342,93 @@ def _evaluate_leaves[O: TreeObs](
         leaf.env, leaf.obs = None, None
 
 
+def _sample_rollout_action(probs: Sequence[float], rng: random.Random) -> int | None:
+    if not probs:
+        return None
+    if len(probs) == 1:
+        return 0
+    if sum(probs) <= 0.0:
+        return None
+    return rng.choices(range(len(probs)), weights=probs, k=1)[0]
+
+
+def _init_leaf_rollouts[O: TreeObs](leaves: Sequence[TreeNode[O]], *, seed: int) -> list[_LeafRollout[O]]:
+    rollouts: list[_LeafRollout[O]] = []
+    for leaf in leaves:
+        if not leaf.done and not leaf.failed and leaf.env is not None and leaf.obs is not None:
+            pseed = seed * _BRANCH_MULT + leaf.world_idx * _WORLD_STRIDE
+            rollouts.append(_LeafRollout(leaf=leaf, env=leaf.env, obs=leaf.obs, rng=random.Random(pseed)))
+    return rollouts
+
+
+def _advance_rollout_item[O: TreeObs](item: _LeafRollout[O], *, probs: Sequence[float], hero_seat: int) -> bool:
+    action = _sample_rollout_action(probs, item.rng)
+    if action is None:
+        item.leaf.done, item.leaf.failed = True, True
+        item.leaf.env, item.leaf.obs = None, None
+        return False
+    next_obs, done, failed = _safe_tree_step(item.env, action)
+    if failed:
+        item.leaf.done, item.leaf.failed = True, True
+        item.leaf.env, item.leaf.obs = None, None
+        return False
+    if done or next_obs is None or len(next_obs.action_space.actions) == 0:
+        item.leaf.value = _terminal_score(item.env, hero_seat=hero_seat)
+        item.leaf.done = True
+        item.leaf.env, item.leaf.obs = None, None
+        return False
+    item.obs = next_obs
+    return True
+
+
+def _step_rollout_ply[O: TreeObs](
+    active: Sequence[_LeafRollout[O]],
+    *,
+    eval_fn: Callable[[Sequence[O]], tuple[list[tuple[float, ...]], list[float]]],
+    hero_seat: int,
+) -> list[_LeafRollout[O]]:
+    probs_b, _ = eval_fn([item.obs for item in active])
+    return [
+        item
+        for item, probs in zip(active, probs_b, strict=True)
+        if _advance_rollout_item(item, probs=probs, hero_seat=hero_seat)
+    ]
+
+
+def _score_rollout_survivors[O: TreeObs](
+    active: Sequence[_LeafRollout[O]],
+    *,
+    eval_fn: Callable[[Sequence[O]], tuple[list[tuple[float, ...]], list[float]]],
+    hero_seat: int,
+) -> None:
+    if not active:
+        return
+    probs_b, vals_b = eval_fn([item.obs for item in active])
+    for item, probs, val in zip(active, probs_b, vals_b, strict=True):
+        if not probs:
+            item.leaf.failed = True
+        else:
+            seat = _actor_seat(item.env, item.obs)
+            item.leaf.value = _hero_win_prob(seat, hero_seat=hero_seat, active_value=val)
+        item.leaf.env, item.leaf.obs = None, None
+
+
+def _rollout_leaves[O: TreeObs](
+    leaves: Sequence[TreeNode[O]],
+    *,
+    eval_fn: Callable[[Sequence[O]], tuple[list[tuple[float, ...]], list[float]]],
+    hero_seat: int,
+    leaf_horizon: int,
+    seed: int,
+) -> None:
+    active = _init_leaf_rollouts(leaves, seed=seed)
+    for _ in range(leaf_horizon):
+        if not active:
+            return
+        active = _step_rollout_ply(active, eval_fn=eval_fn, hero_seat=hero_seat)
+    _score_rollout_survivors(active, eval_fn=eval_fn, hero_seat=hero_seat)
+
+
 def _backup_opponent(valid_children: Sequence[tuple[float, float]], *, opp_backup: TreeBackupMode) -> float:
     if opp_backup == "minimax":
         return min(val for _, val in valid_children)
@@ -413,7 +517,16 @@ def evaluate_tactical_tree_worlds[O: TreeObs](
         max_forced_steps=config.max_forced_steps,
     )
     eval_leaves = _expand_levels(root_nodes, eval_fn=eval_fn, hero_seat=hero_seat, config=config, seed=seed)
-    _evaluate_leaves(eval_leaves, eval_fn=eval_fn, hero_seat=hero_seat)
+    if config.leaf_horizon > 0:
+        _rollout_leaves(
+            eval_leaves,
+            eval_fn=eval_fn,
+            hero_seat=hero_seat,
+            leaf_horizon=config.leaf_horizon,
+            seed=seed,
+        )
+    else:
+        _evaluate_leaves(eval_leaves, eval_fn=eval_fn, hero_seat=hero_seat)
 
     per_action: dict[int, list[float]] = {act: [] for act in root_actions}
     for root_node in root_nodes:

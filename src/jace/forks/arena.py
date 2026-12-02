@@ -248,11 +248,15 @@ def resolve_search_player_spec(
     tree_max_plies: int = 2,
     tree_tactical_max_plies: int | None = None,
     tree_opp_backup: TreeBackupMode = "minimax",
+    tree_leaf_horizon: int = 0,
     confidence_skip_prob: float | None = None,
     prior_alpha: float = 0.0,
 ) -> SearchPlayerSpec:
     if spec in {"heuristic", "random"} or not isinstance(spec, (Path, tuple)):
         msg = f"Search requires a policy checkpoint, not {spec!r}"
+        raise ValueError(msg)
+    if tree_leaf_horizon < 0:
+        msg = f"tree_leaf_horizon must be >= 0, got {tree_leaf_horizon}"
         raise ValueError(msg)
     ckpt = spec[0] if isinstance(spec, tuple) else spec
     prior, net_p, prior_only = _resolve_belief(
@@ -269,6 +273,7 @@ def resolve_search_player_spec(
         tree_max_plies=tree_max_plies,
         tree_tactical_max_plies=tree_tactical_max_plies,
         tree_opp_backup=tree_opp_backup,
+        tree_leaf_horizon=tree_leaf_horizon,
     )
     return SearchPlayerSpec(ckpt, cfg, prior, net_p, device=device)
 
@@ -400,6 +405,7 @@ def _resolve_arena_player(
         tree_max_plies=summary.tree_max_plies,
         tree_tactical_max_plies=summary.tree_tactical_max_plies,
         tree_opp_backup=summary.tree_opp_backup,
+        tree_leaf_horizon=summary.tree_leaf_horizon,
         confidence_skip_prob=summary.confidence_skip_prob,
         prior_alpha=summary.prior_alpha,
     )
@@ -493,6 +499,7 @@ def _parse_search_configs(args: argparse.Namespace) -> list[SearchConfigSummary 
             tree_max_plies=args.tree_max_plies,
             tree_tactical_max_plies=args.tree_tactical_max_plies,
             tree_opp_backup=args.tree_opp_backup,
+            tree_leaf_horizon=args.tree_leaf_horizon,
             confidence_skip_prob=args.confidence_skip_prob,
             prior_alpha=args.prior_alpha,
         )
@@ -513,6 +520,7 @@ def _parse_search_config_b(args: argparse.Namespace) -> SearchConfigSummary | No
         tree_max_plies=args.tree_max_plies_b,
         tree_tactical_max_plies=args.tree_tactical_max_plies_b,
         tree_opp_backup=args.tree_opp_backup_b,
+        tree_leaf_horizon=args.tree_leaf_horizon_b,
         confidence_skip_prob=args.confidence_skip_prob_b,
         prior_alpha=args.prior_alpha_b,
     )
@@ -537,6 +545,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--tree-max-plies", type=int, default=2)
     p_match.add_argument("--tree-tactical-max-plies", type=int, default=None)
     p_match.add_argument("--tree-opp-backup", choices=("minimax", "expected"), default="minimax")
+    p_match.add_argument("--tree-leaf-horizon", type=int, default=0)
     p_match.add_argument("--confidence-skip-prob", type=float, default=None)
     p_match.add_argument("--prior-alpha", type=float, default=0.0)
     p_match.add_argument("--belief-id", default=None)
@@ -549,6 +558,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--tree-max-plies-b", type=int, default=2)
     p_match.add_argument("--tree-tactical-max-plies-b", type=int, default=None)
     p_match.add_argument("--tree-opp-backup-b", choices=("minimax", "expected"), default="minimax")
+    p_match.add_argument("--tree-leaf-horizon-b", type=int, default=0)
     p_match.add_argument("--confidence-skip-prob-b", type=float, default=None)
     p_match.add_argument("--prior-alpha-b", type=float, default=0.0)
     p_match.add_argument("--belief-id-b", default=None)

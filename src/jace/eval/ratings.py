@@ -46,6 +46,7 @@ class SearchConfigSummary:
     tree_max_plies: int = 2
     tree_tactical_max_plies: int | None = None
     tree_opp_backup: Literal["minimax", "expected"] = "minimax"
+    tree_leaf_horizon: int = 0
     confidence_skip_prob: float | None = None
     prior_alpha: float = 0.0
 
@@ -105,8 +106,9 @@ def _tactical_tree_id_suffix(search: SearchConfigSummary, *, tail: str) -> str:
         if tactical is not None and tactical > search.tree_max_plies
         else f"d{search.tree_max_plies}"
     )
+    leaf_part = f",h{search.tree_leaf_horizon}" if search.tree_leaf_horizon > 0 else ""
     backup_part = f",{search.tree_opp_backup}" if search.tree_opp_backup != "minimax" else ""
-    return f"[tree:w{search.worlds},m{search.tree_branch_width},{depth_part}{backup_part}{tail}]"
+    return f"[tree:w{search.worlds},m{search.tree_branch_width},{depth_part}{leaf_part}{backup_part}{tail}]"
 
 
 def player_id_for(model: str, search: SearchConfigSummary | None) -> str:
