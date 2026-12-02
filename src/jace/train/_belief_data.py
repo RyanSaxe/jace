@@ -9,6 +9,7 @@ training and held-out evaluation.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import multiprocessing as mp
 import random
@@ -20,11 +21,11 @@ import torch
 from managym.enums import ZoneEnum
 
 from jace.belief import (
+    GAMEPLAY_SIGNAL_DIM,
     BayesianDeckPoolPrior,
     BeliefHistoryBatch,
     BeliefHistoryBuffer,
     FormatPrior,
-    pack_history_batches,
 )
 from jace.collect.decks import HumanDeckCatalog, load_human_deck_catalog
 from jace.eval.deals import Deal, PlayerFn, PolicyPlayer, build_human_deals, heuristic_player
@@ -47,8 +48,23 @@ __all__ = (
 _LOGGER = logging.getLogger(__name__)
 _PRIOR_CHUNK = 256
 
-type _HistorySnap = tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]
+type _HistorySnap = tuple[Tensor, Tensor, Tensor]
 type _GameRow = tuple[Tensor, Tensor, int, int, int, Tensor, Tensor, _HistorySnap]
+
+
+@dataclass(frozen=True, slots=True)
+class _CollectedShard:
+    revealed_counts: Tensor
+    gameplay_signals: Tensor
+    opp_hand_sizes: Tensor
+    opp_library_sizes: Tensor
+    turns: Tensor
+    target_deck_copies: Tensor
+    target_hand_copies: Tensor
+    history: BeliefHistoryBatch | None
+    matchup_my_decks: Tensor
+    matchup_opp_decks: Tensor
+    matchup_outcomes: Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,9 +130,19 @@ def _collect_game_rows(
                 hand_snap = env.hand_snapshot(opp).cards
                 target_hand = deck_count_vector(hand_snap, name_to_idx=name_to_idx)
                 target_deck = (deck_vecs[opp] - revealed).clamp_min(0.0)
-                hist_snap = buffers[acting].snapshot_tensors()
+                # Offline collection never calls record_belief, so skip empty earlier-belief tensors.
+                events, card_ids, mask, *_ = buffers[acting].snapshot_tensors()
                 rows.append(
-                    (revealed, signals, hand_sz, lib_sz, int(obs.turn.turn_number), target_deck, target_hand, hist_snap)
+                    (
+                        revealed,
+                        signals,
+                        hand_sz,
+                        lib_sz,
+                        int(obs.turn.turn_number),
+                        target_deck,
+                        target_hand,
+                        (events, card_ids, mask),
+                    )
                 )
             action = int(player(obs))
             obs, _, term, trunc, _ = env.step(action)
@@ -129,81 +155,34 @@ def _collect_game_rows(
     return rows, outcome_pair
 
 
-def _worker_collect(
-    args: tuple[Path | None, list[Deal], tuple[str, ...], int, int, int, bool],
-) -> tuple[list[_GameRow], list[tuple[Tensor, Tensor, float]]]:
-    ckpt_path, deals, card_names, seed, max_actions, sample_stride, deterministic = args
-    torch.set_num_threads(1)
-    name_to_idx = {name: i for i, name in enumerate(card_names)}
-    rows_all: list[_GameRow] = []
-    outcomes_all: list[tuple[Tensor, Tensor, float]] = []
-
-    if ckpt_path is None:
-        player = heuristic_player()
-        for deal in deals:
-            rows, outcome = _collect_game_rows(
-                deal,
-                player=player,
-                card_names=card_names,
-                name_to_idx=name_to_idx,
-                max_actions=max_actions,
-                sample_stride=sample_stride,
-                use_mem=False,
-            )
-            rows_all.extend(rows)
-            if outcome is not None:
-                outcomes_all.append(outcome)
-        return rows_all, outcomes_all
-
-    policy, obs_spec = load_policy(ckpt_path, bucketed_shapes=True)
-    player = PolicyPlayer(policy.eval(), obs_spec, seed=seed, deterministic=deterministic)
-    use_mem = player.needs_decision_memory
-    with player:
-        for deal in deals:
-            rows, outcome = _collect_game_rows(
-                deal,
-                player=player,
-                card_names=card_names,
-                name_to_idx=name_to_idx,
-                max_actions=max_actions,
-                sample_stride=sample_stride,
-                use_mem=use_mem,
-            )
-            rows_all.extend(rows)
-            if outcome is not None:
-                outcomes_all.append(outcome)
-    return rows_all, outcomes_all
-
-
-def _compute_bayesian_priors(revealed_counts: Tensor, prior: FormatPrior) -> Tensor:
-    backend = BayesianDeckPoolPrior()
-    chunks: list[Tensor] = []
-    with torch.no_grad():
-        for start in range(0, revealed_counts.shape[0], _PRIOR_CHUNK):
-            chunk = revealed_counts[start : start + _PRIOR_CHUNK]
-            chunks.append(backend.posterior_deck(chunk, prior))
-    return torch.cat(chunks, dim=0) if chunks else torch.zeros_like(revealed_counts)
-
-
-def _pack_dataset(
+def _pack_shard(
     rows: Sequence[_GameRow],
     outcomes: Sequence[tuple[Tensor, Tensor, float]],
     *,
-    prior: FormatPrior,
-) -> BeliefDataset:
-    num_cards = len(prior.card_names)
-    if not rows:
-        msg = "belief data collection produced zero decision rows"
-        raise RuntimeError(msg)
-    revealed = torch.stack([r[0] for r in rows])
-    signals = torch.stack([r[1] for r in rows])
-    hand_sizes = torch.tensor([r[2] for r in rows], dtype=torch.int64)
-    lib_sizes = torch.tensor([r[3] for r in rows], dtype=torch.int64)
-    turns = torch.tensor([r[4] for r in rows], dtype=torch.int64)
-    target_deck = torch.stack([r[5] for r in rows])
-    target_hand = torch.stack([r[6] for r in rows])
-    history = pack_history_batches([r[7] for r in rows])
-    deck_priors = _compute_bayesian_priors(revealed, prior)
+    num_cards: int,
+) -> _CollectedShard:
+    if rows:
+        revealed = torch.stack([r[0] for r in rows])
+        signals = torch.stack([r[1] for r in rows])
+        hand_sizes = torch.tensor([r[2] for r in rows], dtype=torch.int64)
+        lib_sizes = torch.tensor([r[3] for r in rows], dtype=torch.int64)
+        turns = torch.tensor([r[4] for r in rows], dtype=torch.int64)
+        target_deck = torch.stack([r[5] for r in rows])
+        target_hand = torch.stack([r[6] for r in rows])
+        history: BeliefHistoryBatch | None = BeliefHistoryBatch(
+            events=torch.stack([r[7][0] for r in rows], dim=0),
+            card_ids=torch.stack([r[7][1] for r in rows], dim=0),
+            mask=torch.stack([r[7][2] for r in rows], dim=0),
+        )
+    else:
+        revealed = torch.zeros((0, num_cards), dtype=torch.float32)
+        signals = torch.zeros((0, GAMEPLAY_SIGNAL_DIM), dtype=torch.float32)
+        hand_sizes = torch.zeros((0,), dtype=torch.int64)
+        lib_sizes = torch.zeros((0,), dtype=torch.int64)
+        turns = torch.zeros((0,), dtype=torch.int64)
+        target_deck = torch.zeros((0, num_cards), dtype=torch.float32)
+        target_hand = torch.zeros((0, num_cards), dtype=torch.float32)
+        history = None
 
     if outcomes:
         my_list: list[Tensor] = []
@@ -221,8 +200,7 @@ def _pack_dataset(
         opp_decks = torch.zeros((0, num_cards), dtype=torch.float32)
         matchup_outcomes = torch.zeros((0,), dtype=torch.float32)
 
-    return BeliefDataset(
-        deck_priors=deck_priors,
+    return _CollectedShard(
         revealed_counts=revealed,
         gameplay_signals=signals,
         opp_hand_sizes=hand_sizes,
@@ -230,10 +208,128 @@ def _pack_dataset(
         turns=turns,
         target_deck_copies=target_deck,
         target_hand_copies=target_hand,
+        history=history,
         matchup_my_decks=my_decks,
         matchup_opp_decks=opp_decks,
         matchup_outcomes=matchup_outcomes,
-        history=history,
+    )
+
+
+def _worker_collect(
+    args: tuple[Path | None, list[Deal], tuple[str, ...], int, int, int, bool],
+) -> _CollectedShard:
+    ckpt_path, deals, card_names, seed, max_actions, sample_stride, deterministic = args
+    torch.set_num_threads(1)
+    name_to_idx = {name: i for i, name in enumerate(card_names)}
+    rows_all: list[_GameRow] = []
+    outcomes_all: list[tuple[Tensor, Tensor, float]] = []
+
+    with contextlib.ExitStack() as stack:
+        if ckpt_path is None:
+            player: PlayerFn = heuristic_player()
+            use_mem = False
+        else:
+            policy, obs_spec = load_policy(ckpt_path, bucketed_shapes=True)
+            policy_player = stack.enter_context(
+                PolicyPlayer(policy.eval(), obs_spec, seed=seed, deterministic=deterministic)
+            )
+            player = policy_player
+            use_mem = policy_player.needs_decision_memory
+        for deal in deals:
+            rows, outcome = _collect_game_rows(
+                deal,
+                player=player,
+                card_names=card_names,
+                name_to_idx=name_to_idx,
+                max_actions=max_actions,
+                sample_stride=sample_stride,
+                use_mem=use_mem,
+            )
+            rows_all.extend(rows)
+            if outcome is not None:
+                outcomes_all.append(outcome)
+
+    # Pack rows into O(1) contiguous tensors before returning across the multiprocessing pipe;
+    # pickling per-row tensors opens one /dev/shm descriptor per tensor and exhausts Linux limits.
+    return _pack_shard(rows_all, outcomes_all, num_cards=len(card_names))
+
+
+def _compute_bayesian_priors(revealed_counts: Tensor, prior: FormatPrior) -> Tensor:
+    backend = BayesianDeckPoolPrior()
+    chunks: list[Tensor] = []
+    with torch.no_grad():
+        for start in range(0, revealed_counts.shape[0], _PRIOR_CHUNK):
+            chunk = revealed_counts[start : start + _PRIOR_CHUNK]
+            chunks.append(backend.posterior_deck(chunk, prior))
+    return torch.cat(chunks, dim=0) if chunks else torch.zeros_like(revealed_counts)
+
+
+def _concat_histories(histories: Sequence[BeliefHistoryBatch]) -> BeliefHistoryBatch:
+    if len(histories) == 1:
+        return histories[0]
+    return BeliefHistoryBatch(
+        events=torch.cat([h.events for h in histories], dim=0),
+        card_ids=torch.cat([h.card_ids for h in histories], dim=0),
+        mask=torch.cat([h.mask for h in histories], dim=0),
+    )
+
+
+def _concat_outcomes(shards: Sequence[_CollectedShard], *, num_cards: int) -> tuple[Tensor, Tensor, Tensor]:
+    with_outcomes = [s for s in shards if s.matchup_outcomes.numel() > 0]
+    if not with_outcomes:
+        return (
+            torch.zeros((0, num_cards), dtype=torch.float32),
+            torch.zeros((0, num_cards), dtype=torch.float32),
+            torch.zeros((0,), dtype=torch.float32),
+        )
+    return (
+        torch.cat([s.matchup_my_decks for s in with_outcomes], dim=0),
+        torch.cat([s.matchup_opp_decks for s in with_outcomes], dim=0),
+        torch.cat([s.matchup_outcomes for s in with_outcomes], dim=0),
+    )
+
+
+def _merge_shards(
+    shards: Sequence[_CollectedShard],
+    *,
+    prior: FormatPrior,
+    seed: int,
+) -> BeliefDataset:
+    non_empty = [s for s in shards if s.turns.numel() > 0]
+    if not non_empty:
+        msg = "belief data collection produced zero decision rows"
+        raise RuntimeError(msg)
+
+    revealed = torch.cat([s.revealed_counts for s in non_empty], dim=0)
+    signals = torch.cat([s.gameplay_signals for s in non_empty], dim=0)
+    hand_sizes = torch.cat([s.opp_hand_sizes for s in non_empty], dim=0)
+    lib_sizes = torch.cat([s.opp_library_sizes for s in non_empty], dim=0)
+    turns = torch.cat([s.turns for s in non_empty], dim=0)
+    target_deck = torch.cat([s.target_deck_copies for s in non_empty], dim=0)
+    target_hand = torch.cat([s.target_hand_copies for s in non_empty], dim=0)
+    histories = [s.history for s in non_empty if s.history is not None]
+    history = _concat_histories(histories) if len(histories) == len(non_empty) else None
+
+    rng = random.Random(seed)
+    order = list(range(turns.numel()))
+    rng.shuffle(order)
+    perm = torch.tensor(order, dtype=torch.int64)
+
+    revealed = revealed[perm]
+    my_decks, opp_decks, matchup_outcomes = _concat_outcomes(shards, num_cards=len(prior.card_names))
+    return BeliefDataset(
+        deck_priors=_compute_bayesian_priors(revealed, prior),
+        revealed_counts=revealed,
+        gameplay_signals=signals[perm],
+        opp_hand_sizes=hand_sizes[perm],
+        opp_library_sizes=lib_sizes[perm],
+        turns=turns[perm],
+        target_deck_copies=target_deck[perm],
+        target_hand_copies=target_hand[perm],
+        matchup_my_decks=my_decks,
+        matchup_opp_decks=opp_decks,
+        matchup_outcomes=matchup_outcomes,
+        history=None if history is None else history.slice_rows(perm),
     )
 
 
@@ -252,6 +348,9 @@ def collect_belief_dataset(
 ) -> BeliefDataset:
     loaded = catalog if isinstance(catalog, HumanDeckCatalog) else load_human_deck_catalog(catalog)
     deals = build_human_deals(loaded, split=split, count=num_games, seed=seed, decklists="closed")
+    if not deals:
+        msg = "belief data collection produced zero decision rows"
+        raise RuntimeError(msg)
     workers = max(1, min(num_workers, len(deals)))
     shards = [[d for i, d in enumerate(deals) if i % workers == r] for r in range(workers)]
     tasks = [
@@ -259,19 +358,9 @@ def collect_belief_dataset(
         for r, shard in enumerate(shards)
         if shard
     ]
-    rows: list[_GameRow] = []
-    outcomes: list[tuple[Tensor, Tensor, float]] = []
     if len(tasks) == 1:
-        r_part, o_part = _worker_collect(tasks[0])
-        rows.extend(r_part)
-        outcomes.extend(o_part)
+        collected = [_worker_collect(tasks[0])]
     else:
         with mp.get_context("spawn").Pool(len(tasks)) as pool:
-            for r_part, o_part in pool.map(_worker_collect, tasks):
-                rows.extend(r_part)
-                outcomes.extend(o_part)
-    rng = random.Random(seed)
-    order = list(range(len(rows)))
-    rng.shuffle(order)
-    shuffled_rows = [rows[i] for i in order]
-    return _pack_dataset(shuffled_rows, outcomes, prior=prior)
+            collected = pool.map(_worker_collect, tasks)
+    return _merge_shards(collected, prior=prior, seed=seed)
