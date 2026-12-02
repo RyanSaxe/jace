@@ -12,6 +12,7 @@ an optional differentiable `PolicyBeliefAuxHead` on `ActorCritic.decision_memory
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
 from collections import deque
@@ -78,6 +79,36 @@ _MIN_AUX_ROWS = 4
 _MIN_TRAIN_ROWS = 32
 _MIN_V0_ROWS = 8
 _MAX_REPLAY_ACTIONS = 600
+_LOGGER = logging.getLogger(__name__)
+
+
+def _restore_stream_checkpoint(
+    module: nn.Module,
+    path: Path,
+    *,
+    embedding_prefix: str,
+    device: torch.device,
+) -> bool:
+    if not path.is_file():
+        return False
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("state_dict"), dict):
+        msg = f"unexpected belief checkpoint payload at {path}"
+        raise TypeError(msg)
+    raw_state = payload["state_dict"]
+    filtered = {str(k): v for k, v in raw_state.items() if not str(k).startswith(embedding_prefix)}
+    raw_enc = payload.get("program_encoder_state")
+    if isinstance(raw_enc, dict):
+        merged = {**filtered, **{f"{embedding_prefix}{k}": v for k, v in raw_enc.items()}}
+        module.load_state_dict(merged, strict=True)
+    else:
+        missing, unexpected = module.load_state_dict(filtered, strict=False)
+        non_emb_missing = [k for k in missing if not k.startswith(embedding_prefix)]
+        if unexpected or non_emb_missing:
+            msg = f"incompatible belief checkpoint {path}: missing={non_emb_missing}, unexpected={unexpected}"
+            raise RuntimeError(msg)
+    module.to(device)
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +316,7 @@ class BeliefStreamTrainer:
         layout: RunLayout,
         device: str,
         seed: int = 1,
+        resume: bool = False,
     ) -> None:
         self.spec = spec
         self._catalog = catalog
@@ -316,6 +348,8 @@ class BeliefStreamTrainer:
         self.v0 = MatchupPredictor(
             build_program_card_encoder(catalog.card_names), width=32, layers=2, heads=4, dropout=0.3
         ).to(self._device)
+        if resume:
+            self._restore_existing_checkpoints()
         self._belief_opt = torch.optim.AdamW(self.belief_net.parameters(), lr=spec.lr, weight_decay=1e-2)
         self._v0_opt = torch.optim.AdamW(self.v0.parameters(), lr=spec.lr, weight_decay=5e-2)
 
@@ -337,6 +371,29 @@ class BeliefStreamTrainer:
         self._outcomes: deque[tuple[Tensor, Tensor, float]] = deque(maxlen=max(1024, spec.capacity // 4))
         self._val_ds: BeliefDataset | None = None
         self._save_prior()
+
+    def _restore_existing_checkpoints(self) -> None:
+        belief_dir = self._layout.root / "belief"
+        if _restore_stream_checkpoint(
+            self.belief_net,
+            belief_dir / "belief_net.pt",
+            embedding_prefix="embedding.",
+            device=self._device,
+        ):
+            _LOGGER.info("restored BeliefNet weights from %s", belief_dir / "belief_net.pt")
+        if _restore_stream_checkpoint(
+            self.v0,
+            belief_dir / "v0.pt",
+            embedding_prefix="deck_encoder.embedding.",
+            device=self._device,
+        ):
+            _LOGGER.info("restored V0 weights from %s", belief_dir / "v0.pt")
+
+    def save_checkpoints(self) -> None:
+        belief_dir = self._layout.root / "belief"
+        belief_dir.mkdir(parents=True, exist_ok=True)
+        save_belief_net(belief_dir / "belief_net.pt", self.belief_net)
+        save_v0_checkpoint(belief_dir / "v0.pt", self.v0)
 
     def _save_prior(self) -> None:
         belief_dir = self._layout.root / "belief"
@@ -552,10 +609,7 @@ class BeliefStreamTrainer:
         return _aux_loss
 
     def evaluate_and_save(self, update_idx: int) -> dict[str, object] | None:
-        belief_dir = self._layout.root / "belief"
-        belief_dir.mkdir(parents=True, exist_ok=True)
-        save_belief_net(belief_dir / "belief_net.pt", self.belief_net)
-        save_v0_checkpoint(belief_dir / "v0.pt", self.v0)
+        self.save_checkpoints()
         if not self.spec.enabled or self.spec.eval_games <= 0:
             return None
         if self._val_ds is None:
@@ -631,6 +685,7 @@ def open_belief_stream_trainer(
     layout: RunLayout,
     device: str,
     seed: int,
+    resume: bool = False,
 ) -> BeliefStreamTrainer | None:
     if not spec.active:
         return None
@@ -642,4 +697,5 @@ def open_belief_stream_trainer(
         layout=layout,
         device=device,
         seed=seed,
+        resume=resume,
     )

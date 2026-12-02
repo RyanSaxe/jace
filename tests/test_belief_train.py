@@ -7,11 +7,13 @@ import pytest
 import torch
 
 from jace.belief import GAMEPLAY_SIGNAL_DIM, HISTORY_EVENT_DIM, MAX_HISTORY_STEPS, BeliefNet, fit_format_prior
+from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.deals import build_human_deals
+from jace.storage.gameplay import RunLayout
 from jace.train._belief_data import _merge_shards, _pack_shard, _worker_collect, collect_belief_dataset
 from jace.train.belief import BeliefExperimentConfig, run_belief_experiment
-from jace.train.belief_stream import BeliefStreamSpec
+from jace.train.belief_stream import BeliefStreamSpec, BeliefStreamTrainer
 from jace.train.full_data import FullDataConfig, run_full_data_training
 
 
@@ -224,3 +226,89 @@ def test_collect_belief_dataset_multiworker_merges_valid_packed_shards(tmp_path:
     assert merged.history is not None
     with pytest.raises(RuntimeError, match="zero decision rows"):
         _merge_shards((empty,), prior=prior, seed=19)
+
+
+def _assert_state_close(
+    actual: dict[str, torch.Tensor],
+    expected: dict[str, torch.Tensor],
+    *,
+    skip_prefix: str | None = None,
+) -> None:
+    for key, val in expected.items():
+        if skip_prefix is not None and key.startswith(skip_prefix):
+            continue
+        assert torch.allclose(actual[key], val), f"mismatch at {key}"
+
+
+def test_belief_stream_trainer_persists_weights_across_resume(tmp_path: Path) -> None:
+    decks_path = tmp_path / "tiny_decks.pt"
+    _write_tiny_deck_catalog(decks_path)
+    catalog = load_human_deck_catalog(decks_path)
+    agent, obs_space = build_agent(hidden_dim=16, attention_layers=1)
+    layout = RunLayout.for_root(tmp_path / "runs" / "resume-test" / "r1").ensure_dirs()
+    spec = BeliefStreamSpec(enabled=True, hidden_dim=16, eval_games=0)
+
+    torch.manual_seed(11)
+    trainer = BeliefStreamTrainer(
+        spec,
+        catalog=catalog,
+        obs_space=obs_space,
+        agent=agent,
+        layout=layout,
+        device="cpu",
+        seed=11,
+    )
+    with torch.no_grad():
+        for param in (*trainer.belief_net.parameters(), *trainer.v0.parameters()):
+            param.add_(0.37)
+    saved_belief = {k: v.detach().clone() for k, v in trainer.belief_net.state_dict().items()}
+    saved_v0 = {k: v.detach().clone() for k, v in trainer.v0.state_dict().items()}
+    trainer.save_checkpoints()
+
+    # Fresh seed with resume=True reloads exact saved belief_net and v0 weights (including PackedProgramEncoder).
+    torch.manual_seed(999)
+    resumed = BeliefStreamTrainer(
+        spec,
+        catalog=catalog,
+        obs_space=obs_space,
+        agent=agent,
+        layout=layout,
+        device="cpu",
+        seed=999,
+        resume=True,
+    )
+    _assert_state_close(resumed.belief_net.state_dict(), saved_belief)
+    _assert_state_close(resumed.v0.state_dict(), saved_v0)
+
+    # Legacy checkpoints without program_encoder_state still reload all non-embedding weights cleanly.
+    belief_ckpt = layout.root / "belief" / "belief_net.pt"
+    legacy_payload = torch.load(belief_ckpt, map_location="cpu", weights_only=True)
+    legacy_payload.pop("program_encoder_state", None)
+    torch.save(legacy_payload, belief_ckpt)
+    legacy_resumed = BeliefStreamTrainer(
+        spec,
+        catalog=catalog,
+        obs_space=obs_space,
+        agent=agent,
+        layout=layout,
+        device="cpu",
+        seed=555,
+        resume=True,
+    )
+    _assert_state_close(legacy_resumed.belief_net.state_dict(), saved_belief, skip_prefix="embedding.")
+
+    # Without resume=True, startup initializes fresh weights rather than reloading.
+    fresh = BeliefStreamTrainer(
+        spec,
+        catalog=catalog,
+        obs_space=obs_space,
+        agent=agent,
+        layout=layout,
+        device="cpu",
+        seed=777,
+        resume=False,
+    )
+    assert not torch.allclose(
+        fresh.belief_net.state_dict()["scalar_encoder.0.weight"],
+        saved_belief["scalar_encoder.0.weight"],
+    )

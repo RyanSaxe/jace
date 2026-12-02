@@ -99,6 +99,7 @@ def save_v0_checkpoint(path: Path, predictor: MatchupPredictor) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     emb = predictor.deck_encoder.embedding
     raw_state = predictor.state_dict()
+    program_state: dict[str, Tensor] | None = None
     if isinstance(emb, CardTable):
         frozen = emb.table.detach().cpu()
         cleaned = raw_state
@@ -106,10 +107,15 @@ def save_v0_checkpoint(path: Path, predictor: MatchupPredictor) -> None:
         with torch.no_grad():
             card_ids = torch.arange(emb.cards, device=emb.device, dtype=torch.int64)
             frozen = emb(card_ids).detach().cpu()
+        if isinstance(emb, PackedProgramEncoder):
+            program_state = {k: v.detach().cpu() for k, v in emb.state_dict().items()}
         cleaned = {k: v for k, v in raw_state.items() if not k.startswith("deck_encoder.embedding.")}
         cleaned["deck_encoder.embedding.table"] = frozen
+    payload: dict[str, object] = {"width": predictor.width, "card_table": frozen, "state_dict": cleaned}
+    if program_state is not None:
+        payload["program_encoder_state"] = program_state
     tmp_path = path.with_suffix(f"{path.suffix}.tmp")
-    torch.save({"width": predictor.width, "card_table": frozen, "state_dict": cleaned}, tmp_path)
+    torch.save(payload, tmp_path)
     tmp_path.replace(path)
 
 

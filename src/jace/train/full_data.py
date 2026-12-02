@@ -376,6 +376,8 @@ def _handle_eval_or_resume(
             agent=agent,
             ema=ema_weights,
         )
+        if belief_trainer is not None:
+            belief_trainer.save_checkpoints()
 
 
 def _make_update_callback(
@@ -492,6 +494,7 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
         layout=layout,
         device=cfg.learn_device,
         seed=cfg.seed,
+        resume=cfg.resume,
     )
     effective_record_fraction = max(cfg.record_train_fraction, 0.25 if belief_trainer is not None else 0.0)
 
