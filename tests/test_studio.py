@@ -857,3 +857,65 @@ def test_studio_fails_fast_on_missing_checkpoint_and_never_fabricates_heuristic_
         },
     )
     assert missing_compare.status_code == 404
+
+
+def test_studio_reads_cross_set_eval_metrics_into_eval_curves(tmp_path: Path) -> None:
+    run_dir = tmp_path / "exp-fdn" / "run-zero-shot"
+    run_dir.mkdir(parents=True)
+    (run_dir / "config.json").write_text(
+        json.dumps({"updates": 400, "cross_set_eval_set": "FDN", "cross_set_eval_every": 200}) + "\n",
+        encoding="utf-8",
+    )
+    rows = [
+        {"kind": "train", "update": 200, "tps": 1500.0, "entropy": 0.45},
+        {"kind": "eval", "update": 200, "held_out_det_win_rate": 0.71, "win_rate_vs_heuristic": 0.69},
+        {
+            "kind": "cross_set_eval",
+            "update": 200,
+            "set_code": "FDN",
+            "win_rate_vs_heuristic": 0.56,
+            "ci95_low": 0.49,
+            "ci95_high": 0.63,
+            "sweeps_won": 35,
+            "sweeps_lost": 23,
+            "splits": 42,
+            "los": 0.9412,
+            "deals": 100,
+            "deck_count": 40,
+            "unique_set_cards": 145,
+            "ms_per_decision": 1.42,
+        },
+        {
+            "kind": "cross_set_eval",
+            "update": 250,
+            "set_code": "FDN",
+            "win_rate_vs_heuristic": 0.61,
+            "ci95_low": 0.54,
+            "ci95_high": 0.68,
+            "los": 0.991,
+            "ms_per_decision": 1.38,
+        },
+    ]
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    client = TestClient(create_app(StudioConfig(runs_dir=tmp_path, allow_scryfall_network=False)))
+    catalog = client.get("/api/runs").json()
+    assert "cross_set_fdn_win_rate" in catalog["eval_metric_keys"]
+    assert "cross_set_fdn_win_rate" not in catalog["train_metric_keys"]
+    assert "win_rate_vs_heuristic" not in catalog["train_metric_keys"]
+
+    run_summary = catalog["runs"][0]
+    assert run_summary["latest_tps"] == 1500.0
+    assert run_summary["latest_metrics"]["cross_set_fdn_win_rate"] == 0.61
+    assert run_summary["best_metrics"]["cross_set_fdn_win_rate"] == 0.61
+
+    detail = client.get("/api/runs/exp-fdn/run-zero-shot").json()
+    assert len(detail["eval_points"]) == 2
+    assert detail["eval_points"][0]["update"] == 200
+    assert detail["eval_points"][0]["held_out_det_win_rate"] == 0.71
+    assert detail["eval_points"][0]["win_rate_vs_heuristic"] == 0.69
+    assert detail["eval_points"][0]["cross_set_fdn_win_rate"] == 0.56
+    assert detail["eval_points"][0]["cross_set_fdn_ci_low"] == 0.49
+    assert detail["eval_points"][0]["cross_set_fdn_ci_high"] == 0.63
+    assert detail["eval_points"][1]["update"] == 250
+    assert detail["eval_points"][1]["cross_set_fdn_win_rate"] == 0.61

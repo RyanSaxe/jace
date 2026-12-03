@@ -5,9 +5,10 @@ sharded multi-process CPU or in-process GPU/native collection, auto-resolved CUD
 precision (`bf16`) and live-token attention, optional `stream_norm`/`focus_film`,
 AlphaStar-style even-odds snapshot matching, batch-to-batch gradient-agreement logging,
 compact `bf16` dense early weight snapshots, atomic checkpoint resume, a `< 60s`
-`--preflight` smoke gate, and fast multi-worker mirrored evaluations strictly on
-unseen held-out human decks. CLI parsing, configuration, and preflight checks live in
-`jace.train._full_data_cli` and are re-exported here.
+`--preflight` smoke gate, fast multi-worker mirrored evaluations strictly on
+unseen held-out human decks, and periodic zero-shot cross-set evaluation (default
+`FDN`, scheduled by `should_run_cross_set_eval`). CLI parsing, configuration, and
+preflight checks live in `jace.train._full_data_cli` and are re-exported here.
 """
 
 from __future__ import annotations
@@ -16,9 +17,11 @@ import copy
 import json
 import re
 import sys
+import tempfile
 from contextlib import ExitStack
 from dataclasses import asdict
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -47,8 +50,9 @@ from jace.eval import (
     run_forensics,
     summarize_paired_deals,
 )
+from jace.eval.cross_set import evaluate_cross_set
 from jace.forks.audit import open_batched_fork_hook
-from jace.policy import ObservationSpec, PolicyNet, load_policy
+from jace.policy import ObservationSpec, PolicyNet, load_policy, save_policy
 from jace.rl import (
     EmaWeights,
     SnapshotPool,
@@ -86,9 +90,9 @@ from jace.train.belief_stream import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
+    from collections.abc import Callable, Sequence
 
+    from jace.eval.cross_set import CrossSetEvalResult
     from jace.rl import PrecisionKind
     from jace.rl.loop import CollectFn, UpdateCallback
     from jace.train.belief_stream import BeliefStreamTrainer
@@ -101,6 +105,7 @@ __all__ = (
     "resolve_precision",
     "run_full_data_training",
     "run_preflight",
+    "should_run_cross_set_eval",
 )
 
 _RESUME_FILENAME = "resume-state.pt"
@@ -137,6 +142,74 @@ def _evaluate_configured_opponents(
     return payload_entries, metric_entries
 
 
+def _snapshot_eval_agent(agent: PolicyNet, *, ema_weights: EmaWeights | None) -> PolicyNet:
+    eval_agent = copy.deepcopy(agent).to("cpu").eval()
+    if ema_weights is not None:
+        ema_weights.copy_to(eval_agent)
+    return eval_agent
+
+
+def should_run_cross_set_eval(iteration: int, *, cfg: FullDataConfig) -> bool:
+    if cfg.cross_set_eval_every <= 0 or not cfg.cross_set_eval_set.strip() or iteration <= 0:
+        return False
+    return iteration % cfg.cross_set_eval_every == 0 or (
+        iteration == cfg.updates and cfg.updates >= cfg.cross_set_eval_every
+    )
+
+
+def _run_cross_set_eval(
+    agent: PolicyNet,
+    *,
+    obs_space: ObservationSpec,
+    layout: RunLayout,
+    iteration: int,
+    cfg: FullDataConfig,
+    ema_weights: EmaWeights | None,
+    ckpt_path: Path | None = None,
+    eval_fn: Callable[..., CrossSetEvalResult] | None = None,
+) -> CrossSetEvalResult:
+    runner = evaluate_cross_set if eval_fn is None else eval_fn
+    with ExitStack() as stack:
+        if ckpt_path is not None and ckpt_path.is_file():
+            target_ckpt = ckpt_path
+        else:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="jace-cross-set-eval-")))
+            target_ckpt = tmp_dir / f"iter-{iteration:04d}.safetensors"
+            eval_agent = _snapshot_eval_agent(agent, ema_weights=ema_weights)
+            save_policy(eval_agent, obs_space, path=target_ckpt, extra={"iteration": iteration, "ema": cfg.ema})
+        result = runner(
+            str(target_ckpt),
+            model_b="heuristic",
+            set_code=cfg.cross_set_eval_set.strip(),
+            deals=cfg.cross_set_eval_deals,
+            deck_count=cfg.cross_set_eval_deck_count,
+            seed=cfg.cross_set_eval_seed,
+            num_workers=cfg.eval_workers,
+            deterministic=True,
+            runs_dir=cfg.runs_dir,
+        )
+    append_metric(
+        layout,
+        {
+            "kind": "cross_set_eval",
+            "update": iteration,
+            "set_code": result.set_code,
+            "win_rate_vs_heuristic": round(result.win_rate_a, 4),
+            "ci95_low": round(result.ci95_low, 4),
+            "ci95_high": round(result.ci95_high, 4),
+            "sweeps_won": result.sweeps_a,
+            "sweeps_lost": result.sweeps_b,
+            "splits": result.splits,
+            "los": round(result.los_a, 4),
+            "deals": result.deals,
+            "deck_count": result.deck_count,
+            "unique_set_cards": result.unique_set_cards,
+            "ms_per_decision": round(result.ms_per_decision_a, 3),
+        },
+    )
+    return result
+
+
 def _evaluate_full_data(
     agent: PolicyNet,
     baseline: PolicyNet,
@@ -153,9 +226,7 @@ def _evaluate_full_data(
     ema_weights: EmaWeights | None,
     record_games: bool,
 ) -> dict[str, object]:
-    eval_agent = copy.deepcopy(agent).to("cpu").eval()
-    if ema_weights is not None:
-        ema_weights.copy_to(eval_agent)
+    eval_agent = _snapshot_eval_agent(agent, ema_weights=ema_weights)
     ckpt_path, _ = save_policy_checkpoint(
         eval_agent,
         obs_space=obs_space,
@@ -361,9 +432,11 @@ def _handle_eval_or_resume(
     pool: SnapshotPool | None,
     ema_weights: EmaWeights | None,
     run_eval: partial[dict[str, object]],
+    run_cross_set_eval: Callable[..., CrossSetEvalResult] | None = None,
     belief_trainer: BeliefStreamTrainer | None,
 ) -> None:
-    if update % cfg.eval_every == 0 or update == cfg.updates:
+    ran_eval = update % cfg.eval_every == 0 or update == cfg.updates
+    if ran_eval:
         run_eval(iteration=update, record_games=True)
         if belief_trainer is not None:
             belief_trainer.evaluate_and_save(update)
@@ -378,6 +451,8 @@ def _handle_eval_or_resume(
         )
         if belief_trainer is not None:
             belief_trainer.save_checkpoints()
+    if run_cross_set_eval is not None and should_run_cross_set_eval(update, cfg=cfg):
+        run_cross_set_eval(iteration=update, ckpt_path=layout.checkpoint_path(update) if ran_eval else None)
 
 
 def _make_update_callback(
@@ -390,6 +465,7 @@ def _make_update_callback(
     ema_weights: EmaWeights | None,
     records: list[StepRecord],
     run_eval: partial[dict[str, object]],
+    run_cross_set_eval: Callable[..., CrossSetEvalResult] | None = None,
     belief_trainer: BeliefStreamTrainer | None,
 ) -> UpdateCallback:
     def on_update(record: StepRecord) -> None:
@@ -408,6 +484,7 @@ def _make_update_callback(
             pool=pool,
             ema_weights=ema_weights,
             run_eval=run_eval,
+            run_cross_set_eval=run_cross_set_eval,
             belief_trainer=belief_trainer,
         )
 
@@ -483,6 +560,14 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
         snapshot_pool=pool,
         ema_weights=ema_weights,
     )
+    run_cross_set_eval = partial(
+        _run_cross_set_eval,
+        agent,
+        obs_space=obs_space,
+        layout=layout,
+        cfg=cfg,
+        ema_weights=ema_weights,
+    )
     if start_update == 1:
         run_eval(iteration=0, record_games=False)
 
@@ -507,6 +592,7 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
         ema_weights=ema_weights,
         records=records,
         run_eval=run_eval,
+        run_cross_set_eval=run_cross_set_eval,
         belief_trainer=belief_trainer,
     )
 

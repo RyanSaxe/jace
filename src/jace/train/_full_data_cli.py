@@ -121,6 +121,11 @@ class FullDataConfig:
     resume_save_every: int = 25
     eval_deals: int = 100
     eval_opponents: tuple[str, ...] = ("heuristic",)
+    cross_set_eval_set: str = "FDN"
+    cross_set_eval_every: int = 200
+    cross_set_eval_deals: int = 100
+    cross_set_eval_deck_count: int = 40
+    cross_set_eval_seed: int = 9901
     forensics_deals: int = 20
     probe_count: int = 64
     record_train_fraction: float = 0.01
@@ -294,6 +299,7 @@ def execute_preflight(
             updates=_PREFLIGHT_UPDATES,
             eval_every=_PREFLIGHT_UPDATES,
             resume_save_every=_PREFLIGHT_UPDATES,
+            cross_set_eval_every=0,
             eval_deals=2,
             forensics_deals=2,
             probe_count=4,
@@ -365,6 +371,20 @@ def parse_full_data_args(argv: Sequence[str] | None) -> FullDataConfig:
         default="heuristic",
         help="Comma-separated player specs to benchmark against during eval (or 'none').",
     )
+    parser.add_argument(
+        "--cross-set-eval-set",
+        default="FDN",
+        help="Compiled managym set code for periodic zero-shot cross-set eval (empty disables).",
+    )
+    parser.add_argument(
+        "--cross-set-eval-every",
+        type=int,
+        default=200,
+        help="Update interval for periodic zero-shot cross-set eval (0 disables).",
+    )
+    parser.add_argument("--cross-set-eval-deals", type=int, default=100)
+    parser.add_argument("--cross-set-eval-deck-count", type=int, default=40)
+    parser.add_argument("--cross-set-eval-seed", type=int, default=9901)
     parser.add_argument("--forensics-deals", type=int, default=20)
     parser.add_argument("--probe-count", type=int, default=64)
     parser.add_argument("--record-train-fraction", type=float, default=0.01)
