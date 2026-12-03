@@ -10,7 +10,7 @@ import torch
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
     BeliefNet,
-    MatchupPredictor,
+    DeckScorer,
     SetTransformerPrior,
     belief_loss,
     load_belief_net,
@@ -89,7 +89,7 @@ def test_freeze_and_belief_checkpoint_roundtrip_preserve_exact_outputs(tmp_path:
     assert not list(frozen.parameters())
     assert torch.allclose(frozen(cards), encoder(cards).detach(), atol=1e-6)
 
-    # Verify gradients flow through PackedProgramEncoder inside BeliefNet, SetTransformerPrior, and MatchupPredictor.
+    # Verify gradients flow through PackedProgramEncoder inside BeliefNet, SetTransformerPrior, and DeckScorer.
     belief_net = BeliefNet(signal_dim=GAMEPLAY_SIGNAL_DIM, hidden_dim=16, embedding=encoder)
     num_cards = len(_PROGRAMS)
     prior = torch.full((2, num_cards), 2.0)
@@ -125,12 +125,12 @@ def test_freeze_and_belief_checkpoint_roundtrip_preserve_exact_outputs(tmp_path:
     assert torch.allclose(d0, d1, atol=1e-5)
     assert torch.allclose(h0, h1, atol=1e-5)
 
-    # Verify SetTransformerPrior and MatchupPredictor accept PackedProgramEncoder directly.
-    v0 = MatchupPredictor(PackedProgramEncoder(_pad(_PROGRAMS), vocabulary_size=_VOCABULARY, width=10), width=16)
+    # Verify SetTransformerPrior and DeckScorer accept PackedProgramEncoder directly.
+    deck_scorer = DeckScorer(PackedProgramEncoder(_pad(_PROGRAMS), vocabulary_size=_VOCABULARY, width=10), width=16)
     set_prior = SetTransformerPrior(
         PackedProgramEncoder(_pad(_PROGRAMS), vocabulary_size=_VOCABULARY, width=10), width=16, layers=1, heads=2
     )
-    assert v0.predict_equity(prior, prior).shape == (2,)
+    assert deck_scorer.predict_equity(prior, prior).shape == (2,)
     assert set_prior(revealed, prior, torch.full((2, num_cards), 1.0)).shape == (2, num_cards)
 
 

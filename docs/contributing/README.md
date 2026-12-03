@@ -19,7 +19,7 @@ each seam exists.
 | `jace.train` | Gameplay self-play and belief training CLIs (`full_data`, `ten_decks`, `harness`, `belief`, `belief_stream`) |
 | `jace.studio` | Local evaluation workbench backend (`app`, `runs`, `index`, `board`, `replay`, `inference`, `analysis`, `benchmarks`, `belief_api`, `scryfall`) |
 | `jace.forks` | Counterfactual forks, batched playouts, closed-decklist search, search Arena, horizon audits (`collect`, `batch`, `search`, `arena`, `audit`) |
-| `jace.belief` | Pure-tensor opponent belief models, history buffers, override projection, and Turn-0 `V_0` (`types`, `embeddings`, `prior`, `history`, `model`, `project`, `v0`, `aux_head`) |
+| `jace.belief` | Pure-tensor opponent belief models, history buffers, override projection, and pre-game `DeckScorer` (`types`, `embeddings`, `prior`, `history`, `model`, `project`, `deck_scorer`, `aux_head`) |
 | `jace.eval` | Unified player registry, mirrored deals, parallel adaptive judging, Arena ledger, puzzles, forensics, probe diffs (`players`, `deals`, `parallel`, `arena`, `report`, `puzzles`, `forensics`, `diffs`) |
 | `jace.collect` | Closed-decklist `PolicyNet` factory, deck/curriculum loading, collectors (`agent`, `decks`, `local`, `pool`) |
 | `jace.policy` | Jace-native v11 gameplay `PolicyNet`, `PolicyScope`, CSR `ObservationBatch` prep, catalog binding, `.safetensors` I/O (`spec`, `catalog`, `prepare`, `encoders`, `model`, `checkpoint`) |
@@ -36,7 +36,7 @@ each seam exists.
 | --- | --- |
 | `uv run python -m jace.train.ten_decks` | 10-deck self-play lab with optional forks |
 | `uv run python -m jace.train.full_data` | Full 17Lands self-play with curricula, snapshots, optional `--belief-stream`, resume |
-| `uv run python -m jace.train.belief` | Train `FormatPrior`, history-aware `BeliefNet`, and Turn-0 `V_0` |
+| `uv run python -m jace.train.belief` | Train `FormatPrior`, history-aware `BeliefNet`, and `DeckScorer` |
 | `uv run python -m jace.train.harness` | Warm-start screens and `--eval-only` adaptive head-to-head |
 | `uv run python -m jace.forks.arena` | Mirrored closed-decklist search Arena matches |
 | `uv run python -m jace.eval.arena` | Arena head-to-head matches, Bradley-Terry leaderboard, and reports |

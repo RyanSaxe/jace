@@ -1,4 +1,4 @@
-/** Right 340px single-purpose Decision Analysis pane (zero tabs): cross-run model diff, Policy/Search switch, Turn-0 V0, win bars, ranked moves & Move Log. */
+/** Right 340px single-purpose Decision Analysis pane (zero tabs): cross-run model diff, Policy/Search switch, Deck Scorer, win bars, ranked moves & Move Log. */
 
 import {
   ChevronDown,

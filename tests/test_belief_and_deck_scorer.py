@@ -1,4 +1,4 @@
-"""Unit tests for `jace.belief` priors, `BeliefNet`, override projection, and `V_0`."""
+"""Unit tests for `jace.belief` priors, `BeliefNet`, override projection, and `DeckScorer`."""
 
 from functools import partial
 from pathlib import Path
@@ -15,12 +15,12 @@ from jace.belief import (
     BeliefNet,
     BeliefOverride,
     BeliefState,
-    MatchupPredictor,
+    DeckScorer,
     PolicyBeliefAuxHead,
     SetTransformerPrior,
     belief_loss,
     evaluate_belief_log_loss,
-    evaluate_opening_hand_vs_v0,
+    evaluate_opening_hand_vs_deck_scorer,
     fit_format_prior,
     infer_belief_state,
     load_belief_net,
@@ -338,30 +338,30 @@ def test_belief_net_beats_format_prior_on_synthetic_heldout_log_loss() -> None:
     assert learned["total_log_loss"] < baseline["total_log_loss"] * 0.8
 
 
-def test_matchup_predictor_and_scorer_contract_and_v0_mulligan_helper() -> None:
+def test_deck_scorer_contract_and_mulligan_helper() -> None:
     embedding = _card_table()
-    predictor = MatchupPredictor(embedding, width=16, layers=1, heads=2)
+    deck_scorer = DeckScorer(embedding, width=16, layers=1, heads=2)
     decks = _sample_meta_decks()
     prior = fit_format_prior("TEST", CARD_NAMES, decks)
 
-    logits = predictor(decks, prior.mean_copies)
-    equity = predictor.predict_equity(decks, prior.mean_copies)
+    logits = deck_scorer(decks, prior.mean_copies)
+    equity = deck_scorer.predict_equity(decks, prior.mean_copies)
     assert logits.shape == (decks.shape[0],)
     assert equity.shape == (decks.shape[0],)
     assert bool(((equity >= 0.0) & (equity <= 1.0)).all())
-    assert len(own_parameters(predictor, embedding)) == len(list(predictor.parameters()))
+    assert len(own_parameters(deck_scorer, embedding)) == len(list(deck_scorer.parameters()))
 
-    scorer: Scorer = partial(score_deck_vs_field, format_prior=prior, predictor=predictor)
+    scorer: Scorer = partial(score_deck_vs_field, format_prior=prior, scorer=deck_scorer)
     scored = scorer(decks)
     assert torch.allclose(scored, logits, atol=1e-6)
 
-    keep_cmp = evaluate_opening_hand_vs_v0(0.58, v0_equity=0.51, mulligans_taken=0)
+    keep_cmp = evaluate_opening_hand_vs_deck_scorer(0.58, deck_score_equity=0.51, mulligans_taken=0)
     assert keep_cmp["recommendation"] == "keep"
     assert keep_cmp["keep_v"] == pytest.approx(0.58)
-    assert keep_cmp["mulligan_v0"] == pytest.approx(0.51)
+    assert keep_cmp["deck_score_equity"] == pytest.approx(0.51)
     assert keep_cmp["delta"] == pytest.approx(0.07)
 
-    mull_cmp = evaluate_opening_hand_vs_v0(0.41, v0_equity=0.52, mulligans_taken=1)
+    mull_cmp = evaluate_opening_hand_vs_deck_scorer(0.41, deck_score_equity=0.52, mulligans_taken=1)
     assert mull_cmp["recommendation"] == "mulligan"
     assert mull_cmp["delta"] == pytest.approx(-0.11)
 
@@ -453,12 +453,12 @@ def test_belief_net_masks_copy_limit_exhausted_cards_and_roundtrips_checkpoint(t
     assert torch.allclose(emb_state_a.hand_probs, emb_state_b.hand_probs, atol=1e-6)
 
 
-def test_matchup_predictor_handles_all_zero_rows_gracefully() -> None:
+def test_deck_scorer_handles_all_zero_rows_gracefully() -> None:
     embedding = _card_table()
-    predictor = MatchupPredictor(embedding, width=16, layers=1, heads=2)
+    deck_scorer = DeckScorer(embedding, width=16, layers=1, heads=2)
     decks = torch.stack((_sample_meta_decks()[0], torch.zeros(len(CARD_NAMES))))
     opp = torch.zeros(len(CARD_NAMES))
-    logits = predictor(decks, opp)
+    logits = deck_scorer(decks, opp)
     assert logits.shape == (2,)
     assert torch.isfinite(logits).all()
 

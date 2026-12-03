@@ -1,4 +1,4 @@
-"""Smoke tests for real-game `BeliefNet` and `MatchupPredictor` training CLI (`jace.train.belief`)."""
+"""Smoke tests for real-game `BeliefNet` and `DeckScorer` training CLI (`jace.train.belief`)."""
 
 from dataclasses import fields, is_dataclass
 from pathlib import Path
@@ -51,7 +51,7 @@ def test_run_belief_experiment_trains_and_saves_artifacts(tmp_path: Path) -> Non
             hidden_dim=16,
             epochs=2,
             batch_size=16,
-            v0_epochs=2,
+            deck_scorer_epochs=2,
             device="cpu",
             seed=17,
             arena_deals=0,
@@ -60,7 +60,7 @@ def test_run_belief_experiment_trains_and_saves_artifacts(tmp_path: Path) -> Non
     belief_dir = out_dir / "belief" / "tiny-test"
     assert (belief_dir / "prior.pt").is_file()
     assert (belief_dir / "belief_net.pt").is_file()
-    assert (belief_dir / "v0.pt").is_file()
+    assert (belief_dir / "deck_scorer.pt").is_file()
     assert (out_dir / "experiment_summary.json").is_file()
     assert isinstance(summary["train_rows"], int)
     assert summary["train_rows"] > 0
@@ -114,11 +114,13 @@ def test_full_data_live_belief_stream_and_policy_aux_memory(tmp_path: Path) -> N
     belief_dir = layout.root / "belief"
     assert (belief_dir / "prior.pt").is_file()
     assert (belief_dir / "belief_net.pt").is_file()
-    assert (belief_dir / "v0.pt").is_file()
+    assert (belief_dir / "deck_scorer.pt").is_file()
     metrics_lines = layout.metrics_path.read_text(encoding="utf-8").splitlines()
     assert any('"kind": "belief_stream"' in line for line in metrics_lines)
+    assert any('"deck_scorer_stream_train_loss"' in line for line in metrics_lines)
     assert any('"belief_policy_aux_loss"' in line for line in metrics_lines)
     assert any('"kind": "belief_eval"' in line for line in metrics_lines)
+    assert any('"deck_scorer_val_bce"' in line for line in metrics_lines)
 
 
 def _count_tensors(obj: object) -> int:
@@ -259,13 +261,13 @@ def test_belief_stream_trainer_persists_weights_across_resume(tmp_path: Path) ->
         seed=11,
     )
     with torch.no_grad():
-        for param in (*trainer.belief_net.parameters(), *trainer.v0.parameters()):
+        for param in (*trainer.belief_net.parameters(), *trainer.deck_scorer.parameters()):
             param.add_(0.37)
     saved_belief = {k: v.detach().clone() for k, v in trainer.belief_net.state_dict().items()}
-    saved_v0 = {k: v.detach().clone() for k, v in trainer.v0.state_dict().items()}
+    saved_deck_scorer = {k: v.detach().clone() for k, v in trainer.deck_scorer.state_dict().items()}
     trainer.save_checkpoints()
 
-    # Fresh seed with resume=True reloads exact saved belief_net and v0 weights (including PackedProgramEncoder).
+    # Fresh seed with resume=True reloads exact saved belief_net and deck_scorer weights (including program encoder).
     torch.manual_seed(999)
     resumed = BeliefStreamTrainer(
         spec,
@@ -278,7 +280,7 @@ def test_belief_stream_trainer_persists_weights_across_resume(tmp_path: Path) ->
         resume=True,
     )
     _assert_state_close(resumed.belief_net.state_dict(), saved_belief)
-    _assert_state_close(resumed.v0.state_dict(), saved_v0)
+    _assert_state_close(resumed.deck_scorer.state_dict(), saved_deck_scorer)
 
     # Legacy checkpoints without program_encoder_state still reload all non-embedding weights cleanly.
     belief_ckpt = layout.root / "belief" / "belief_net.pt"

@@ -2,7 +2,7 @@
 
 Loads saved `FormatPrior` and optional `BeliefNet` artifacts from
 `<runs-dir>/belief/{format}/`, falls back to a dynamic prior built from
-recorded run decks and indexed cards, computes Turn-0 `V_0` keep/mulligan
+recorded run decks and indexed cards, computes pre-game `DeckScorer` keep/mulligan
 deltas, and executes checkpoint-backed or heuristic multi-world local search.
 """
 
@@ -25,7 +25,7 @@ from jace.belief import (
     BeliefOverride,
     BeliefState,
     FormatPrior,
-    evaluate_opening_hand_vs_v0,
+    evaluate_opening_hand_vs_deck_scorer,
     fit_format_prior,
     load_belief_net,
     load_format_prior,
@@ -57,12 +57,12 @@ if TYPE_CHECKING:
     from jace.studio.inference import InferenceEngine
 
 __all__ = (
-    "DEFAULT_V0_EQUITY",
+    "DEFAULT_DECK_SCORE_EQUITY",
     "BeliefInferRequest",
     "BeliefOverrideModel",
     "BeliefProjectRequest",
     "SearchEvaluateRequest",
-    "compute_turn0_v0",
+    "compute_pregame_deck_scorer",
     "execute_search",
     "format_search_actions",
     "load_step_belief",
@@ -71,7 +71,7 @@ __all__ = (
     "to_belief_override",
 )
 
-DEFAULT_V0_EQUITY = 0.5
+DEFAULT_DECK_SCORE_EQUITY = 0.5
 _FORMAT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _BASIC_LANDS = frozenset({"Plains", "Island", "Swamp", "Mountain", "Forest"})
 _BASIC_LAND_LIMIT = 20.0
@@ -199,13 +199,13 @@ def _replay_step_or_404(
     return game, env, obs, seen_obs
 
 
-def compute_turn0_v0(
+def compute_pregame_deck_scorer(
     obs: managym.Observation,
     *,
     inference: InferenceEngine,
     game: RecordedGame,
     ckpt_a: str | None,
-    v0_equity: float,
+    deck_score_equity: float,
 ) -> dict[str, object] | None:
     is_mull = ActionSpaceEnum(int(obs.action_space.action_space_type)).name == "MULLIGAN"
     if int(obs.turn.turn_number) != 0 and not is_mull:
@@ -217,10 +217,10 @@ def compute_turn0_v0(
     primary = eval_pair.get("primary")
     wdl = primary.get("wdl") if isinstance(primary, dict) else None
     keep_v = float(wdl["win"]) if isinstance(wdl, dict) and isinstance(wdl.get("win"), (int, float)) else 0.5
-    compared = evaluate_opening_hand_vs_v0(keep_v, v0_equity=v0_equity)
+    compared = evaluate_opening_hand_vs_deck_scorer(keep_v, deck_score_equity=deck_score_equity)
     return {
         "is_turn0": True,
-        "v0_equity": round(v0_equity, 4),
+        "deck_score_equity": round(deck_score_equity, 4),
         "keep_v": round(float(compared["keep_v"]), 4),
         "delta": round(float(compared["delta"]), 4),
         "recommendation": "Keep" if compared["recommendation"] == "keep" else "Mulligan",
