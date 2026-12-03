@@ -17,10 +17,11 @@ import torch
 from torch import Tensor, nn
 
 from jace.belief.embeddings import CardTable, CardVectors, own_parameters
-from jace.belief.history import HISTORY_EVENT_DIM, BeliefHistoryBatch, age_encoding
+from jace.belief.history import HISTORY_EVENT_DIM, BeliefHistoryBatch, PublicStepInput, age_encoding
 from jace.belief.prior import BayesianDeckPoolPrior, PriorBackend, SetTransformerPrior
 from jace.belief.project import project_belief_overrides
-from jace.belief.types import BeliefState, FormatPrior, PriorBackendName
+from jace.belief.recurrent import RecurrentHistoryEncoder
+from jace.belief.types import BeliefState, FormatPrior, HistoryMode, PriorBackendName
 from jace.cards import PackedProgramEncoder
 from jace.modules import encode_real, transformer
 
@@ -64,14 +65,19 @@ class BeliefNet(nn.Module):
         embedding: CardVectors | None = None,
         dropout: float = 0.0,
         use_history: bool = True,
+        history_mode: HistoryMode = "transformer",
         history_layers: int = 2,
         history_heads: int = 4,
     ) -> None:
         super().__init__()
+        if history_mode not in {"transformer", "gru"}:
+            msg = f"history_mode must be 'transformer' or 'gru', got {history_mode!r}"
+            raise ValueError(msg)
         self.signal_dim = signal_dim
         self.hidden_dim = hidden_dim
         self.dropout = dropout
         self.use_history = use_history
+        self.history_mode: HistoryMode = history_mode
         self.history_layers = history_layers
         self.history_heads = history_heads
         self.embedding: CardVectors | None = embedding
@@ -93,21 +99,79 @@ class BeliefNet(nn.Module):
         self.history_queries: nn.Parameter | None = None
         self.history_encoder: nn.TransformerEncoder | None = None
         self.history_fuse: nn.Linear | None = None
+        self.recurrent_history: RecurrentHistoryEncoder | None = None
         if use_history:
-            self.history_event_proj = nn.Linear(HISTORY_EVENT_DIM, hidden_dim)
-            if embedding is not None:
-                self.earlier_proj = nn.Linear(2 * embedding.width, hidden_dim)
-            self.history_queries = nn.Parameter(torch.randn(_HISTORY_QUERIES, hidden_dim) * hidden_dim**-0.5)
-            self.history_encoder = transformer(hidden_dim, layers=history_layers, heads=history_heads)
-            self.history_fuse = nn.Linear(hidden_dim * 2, hidden_dim)
-            # Zero-init history residual fusion so untrained history path preserves exact prior behavior.
-            nn.init.zeros_(self.history_fuse.weight)
-            nn.init.zeros_(self.history_fuse.bias)
+            self._init_history_module(
+                hidden_dim=hidden_dim,
+                embedding=embedding,
+                dropout=dropout,
+                history_mode=history_mode,
+                history_layers=history_layers,
+                history_heads=history_heads,
+            )
         out = nn.Linear(hidden_dim, 2)
         # Zero-init final projection so the untrained network reproduces the calibrated deck prior.
         nn.init.zeros_(out.weight)
         nn.init.zeros_(out.bias)
         self.card_head = nn.Sequential(nn.Linear(hidden_dim * 3, hidden_dim), nn.GELU(), nn.Dropout(dropout), out)
+
+    def _init_history_module(
+        self,
+        *,
+        hidden_dim: int,
+        embedding: CardVectors | None,
+        dropout: float,
+        history_mode: HistoryMode,
+        history_layers: int,
+        history_heads: int,
+    ) -> None:
+        if history_mode == "gru":
+            self.recurrent_history = RecurrentHistoryEncoder(
+                hidden_dim=hidden_dim,
+                has_card_embeddings=embedding is not None,
+                layers=history_layers,
+                dropout=dropout,
+            )
+            return
+        self.history_event_proj = nn.Linear(HISTORY_EVENT_DIM, hidden_dim)
+        if embedding is not None:
+            self.earlier_proj = nn.Linear(2 * embedding.width, hidden_dim)
+        self.history_queries = nn.Parameter(torch.randn(_HISTORY_QUERIES, hidden_dim) * hidden_dim**-0.5)
+        self.history_encoder = transformer(hidden_dim, layers=history_layers, heads=history_heads)
+        self.history_fuse = nn.Linear(hidden_dim * 2, hidden_dim)
+        # Zero-init history residual fusion so untrained history path preserves exact prior behavior.
+        nn.init.zeros_(self.history_fuse.weight)
+        nn.init.zeros_(self.history_fuse.bias)
+
+    def step_history(
+        self,
+        step_input: PublicStepInput,
+        *,
+        hidden: Tensor | None = None,
+        card_embeddings: Tensor | None = None,
+    ) -> Tensor:
+        if self.recurrent_history is None:
+            msg = "step_history requires BeliefNet(..., use_history=True, history_mode='gru')"
+            raise ValueError(msg)
+        device = self.recurrent_history.scalar_proj.weight.device
+        card_table = self._resolve_card_table(None, device=device, card_embeddings=card_embeddings)
+        card_proj_table = self._project_card_table(card_table)
+        return self.recurrent_history.step(step_input, hidden=hidden, card_proj_table=card_proj_table)
+
+    def encode_history_sequence(
+        self,
+        history: BeliefHistoryBatch,
+        *,
+        hidden: Tensor | None = None,
+        card_embeddings: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        if self.recurrent_history is None:
+            msg = "encode_history_sequence requires BeliefNet(..., use_history=True, history_mode='gru')"
+            raise ValueError(msg)
+        device = self.recurrent_history.scalar_proj.weight.device
+        card_table = self._resolve_card_table(None, device=device, card_embeddings=card_embeddings)
+        card_proj_table = self._project_card_table(card_table)
+        return self.recurrent_history.encode_sequence(history, card_proj_table=card_proj_table, hidden=hidden)
 
     @override
     def forward(
@@ -119,6 +183,8 @@ class BeliefNet(nn.Module):
         opp_library_size: Tensor,
         copy_limits: Tensor | None = None,
         history: BeliefHistoryBatch | None = None,
+        hidden_state: Tensor | None = None,
+        card_embeddings: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         _validate_belief_inputs(
             deck_prior=deck_prior,
@@ -132,18 +198,23 @@ class BeliefNet(nn.Module):
         lib_f = opp_library_size.to(device=deck_prior.device, dtype=torch.float32)
         unseen_total = hand_f + lib_f
 
-        card_table = self._card_table(deck_prior.shape[1], device=deck_prior.device)
-        card_repr = self._encode_cards(deck_prior, revealed_counts, card_table=card_table)
+        card_table = self._resolve_card_table(
+            deck_prior.shape[1], device=deck_prior.device, card_embeddings=card_embeddings
+        )
+        card_proj_table = self._project_card_table(card_table)
+        card_repr = self._encode_cards(deck_prior, revealed_counts, card_proj_table=card_proj_table)
         global_ctx = self._encode_global(gameplay_signals, hand_f=hand_f, lib_f=lib_f, unseen_total=unseen_total)
         board_ctx = _summarize_board(card_repr, deck_prior=deck_prior, revealed_counts=revealed_counts)
 
-        if history is not None and self.history_encoder is not None:
-            hist_ctx = self._encode_history(
-                history,
-                global_ctx=global_ctx,
-                board_ctx=board_ctx,
-                card_table=card_table,
-            )
+        hist_ctx = self._resolve_history_ctx(
+            history=history,
+            hidden_state=hidden_state,
+            global_ctx=global_ctx,
+            board_ctx=board_ctx,
+            card_table=card_table,
+            card_proj_table=card_proj_table,
+        )
+        if hist_ctx is not None:
             global_ctx = global_ctx + hist_ctx
 
         num_cards = deck_prior.shape[1]
@@ -171,21 +242,63 @@ class BeliefNet(nn.Module):
         )
         return deck_copies, hand_probs
 
-    def _card_table(self, num_cards: int, *, device: torch.device) -> Tensor | None:
+    def _resolve_card_table(
+        self,
+        num_cards: int | None,
+        *,
+        device: torch.device,
+        card_embeddings: Tensor | None,
+    ) -> Tensor | None:
+        if card_embeddings is not None:
+            return card_embeddings.to(device=device, dtype=torch.float32)
         if self.embedding is None:
             return None
-        card_ids = torch.arange(num_cards, device=device)
+        count = self.embedding.cards if num_cards is None else num_cards
+        card_ids = torch.arange(count, device=device)
         return self.embedding(card_ids).to(device=device, dtype=torch.float32)
 
-    def _encode_cards(self, deck_prior: Tensor, revealed_counts: Tensor, *, card_table: Tensor | None) -> Tensor:
+    def _project_card_table(self, card_table: Tensor | None) -> Tensor | None:
+        if card_table is None or self.card_project is None:
+            return None
+        return self.card_project(card_table)
+
+    def _encode_cards(self, deck_prior: Tensor, revealed_counts: Tensor, *, card_proj_table: Tensor | None) -> Tensor:
         prior_f = deck_prior.to(dtype=torch.float32).clamp_min(0.0)
         rev_f = revealed_counts.to(dtype=torch.float32).clamp_min(0.0)
         prior_share = prior_f / prior_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
         rev_flag = (rev_f > 0.0).to(dtype=torch.float32)
         encoded = self.scalar_encoder(torch.stack((prior_f.log1p(), rev_f.log1p(), prior_share, rev_flag), dim=-1))
-        if card_table is not None and self.card_project is not None:
-            encoded = encoded + self.card_project(card_table).unsqueeze(0)
+        if card_proj_table is not None:
+            encoded = encoded + card_proj_table.unsqueeze(0)
         return encoded
+
+    def _resolve_history_ctx(
+        self,
+        *,
+        history: BeliefHistoryBatch | None,
+        hidden_state: Tensor | None,
+        global_ctx: Tensor,
+        board_ctx: Tensor,
+        card_table: Tensor | None,
+        card_proj_table: Tensor | None,
+    ) -> Tensor | None:
+        if self.recurrent_history is not None:
+            if history is not None:
+                _, h_final = self.recurrent_history.encode_sequence(
+                    history, card_proj_table=card_proj_table, hidden=hidden_state
+                )
+                return self.recurrent_history.project_hidden(h_final, batch=global_ctx.shape[0])
+            if hidden_state is not None:
+                return self.recurrent_history.project_hidden(hidden_state, batch=global_ctx.shape[0])
+            return None
+        if history is not None and self.history_encoder is not None:
+            return self._encode_history(
+                history,
+                global_ctx=global_ctx,
+                board_ctx=board_ctx,
+                card_table=card_table,
+            )
+        return None
 
     def _encode_global(
         self, gameplay_signals: Tensor, *, hand_f: Tensor, lib_f: Tensor, unseen_total: Tensor
@@ -327,6 +440,8 @@ def infer_belief_state(
     prior_backend: PriorBackend | PriorBackendName = "bayesian_pool",
     matchup_equity: float | None = None,
     history: BeliefHistoryBatch | None = None,
+    hidden_state: Tensor | None = None,
+    card_embeddings: Tensor | None = None,
 ) -> BeliefState:
     backend, backend_name = _resolve_prior_backend(prior_backend)
     device = revealed_counts.device
@@ -340,6 +455,8 @@ def infer_belief_state(
     signals = gameplay_signals.unsqueeze(0) if gameplay_signals.ndim == 1 else gameplay_signals
     limits = prior.copy_limits.to(device=device).unsqueeze(0) if prior.copy_limits is not None else None
     hist_dev = None if history is None else history.to(device)
+    hidden_dev = None if hidden_state is None else hidden_state.to(device)
+    emb_dev = None if card_embeddings is None else card_embeddings.to(device)
     with torch.no_grad():
         deck_copies, hand_probs = model(
             deck_prior.unsqueeze(0),
@@ -349,6 +466,8 @@ def infer_belief_state(
             lib_tensor,
             copy_limits=limits,
             history=hist_dev,
+            hidden_state=hidden_dev,
+            card_embeddings=emb_dev,
         )
     return BeliefState(
         card_names=prior.card_names,
@@ -390,6 +509,7 @@ def save_belief_net(path: Path, model: BeliefNet) -> None:
         "hidden_dim": model.hidden_dim,
         "dropout": model.dropout,
         "use_history": model.use_history,
+        "history_mode": model.history_mode,
         "history_layers": model.history_layers,
         "history_heads": model.history_heads,
         "card_table": card_table,
@@ -402,6 +522,15 @@ def save_belief_net(path: Path, model: BeliefNet) -> None:
     tmp_path.replace(path)
 
 
+def _parse_history_mode(raw: object, *, path: Path) -> HistoryMode:
+    if raw == "transformer":
+        return "transformer"
+    if raw == "gru":
+        return "gru"
+    msg = f"unexpected BeliefNet history_mode {raw!r} at {path}"
+    raise ValueError(msg)
+
+
 def load_belief_net(path: Path) -> BeliefNet:
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):
@@ -411,6 +540,7 @@ def load_belief_net(path: Path) -> BeliefNet:
     hidden_dim = int(payload.get("hidden_dim", 64))
     dropout = float(payload.get("dropout", 0.0))
     use_history = bool(payload.get("use_history", False))
+    history_mode = _parse_history_mode(payload.get("history_mode", "transformer"), path=path)
     history_layers = int(payload.get("history_layers", 2))
     history_heads = int(payload.get("history_heads", 4))
     raw_table = payload.get("card_table")
@@ -422,6 +552,7 @@ def load_belief_net(path: Path) -> BeliefNet:
         embedding=embedding,
         dropout=dropout,
         use_history=use_history,
+        history_mode=history_mode,
         history_layers=history_layers,
         history_heads=history_heads,
     )

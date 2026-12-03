@@ -1,8 +1,10 @@
 """Belief-conditioned local rollout search and opponent-world sampling.
 
-Samples opponent hidden hands from public-observation `BeliefState`
-distributions and evaluates legal root actions across paired CRN worlds in one
-wide batched forward pass per ply.
+Extracts public gameplay tells and public-zone card multisets (`opp_permanents`,
+`hero_permanents`, `stack`, `graveyard`, `exile`) from `managym.Observation`,
+samples opponent hidden hands from `BeliefState` distributions, and evaluates
+legal root actions across paired CRN worlds in one wide batched forward pass
+per ply.
 
 Uses `managym 0.2.7` viewer-safe decklist hypothesis and hand materialization:
 on closed-decklist games, `_materialize_world` builds a format-legal proposed
@@ -29,6 +31,12 @@ from managym.enums import ZoneEnum
 
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
+    MAX_PUBLIC_ZONE_SLOTS,
+    PUBLIC_ZONE_EXILE,
+    PUBLIC_ZONE_GRAVEYARD,
+    PUBLIC_ZONE_HERO_PERMANENTS,
+    PUBLIC_ZONE_OPP_PERMANENTS,
+    PUBLIC_ZONE_STACK,
     BayesianDeckPoolPrior,
     BeliefHistoryBatch,
     BeliefNet,
@@ -55,7 +63,7 @@ from jace.forks.batch import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from torch import Tensor
 
@@ -66,6 +74,7 @@ __all__ = (
     "SearchResult",
     "build_belief_from_obs",
     "extract_public_belief_inputs",
+    "extract_public_zone_tokens",
     "extract_revealed_hand_cards",
     "run_local_search",
     "sample_opponent_worlds",
@@ -153,6 +162,81 @@ def _opp_board_tells(
     return colors, untapped + sum(pool), attacked, blocked, recent_lands
 
 
+def _tally_zone_cards(
+    tallies: dict[tuple[int, int], int],
+    *,
+    zone_id: int,
+    names: Sequence[str],
+    idx_map: Mapping[str, int],
+) -> None:
+    for name in names:
+        if (idx := idx_map.get(name)) is not None:
+            key = (zone_id, idx)
+            tallies[key] = tallies.get(key, 0) + 1
+
+
+def extract_public_zone_tokens(
+    obs: managym.Observation,
+    *,
+    card_names: Sequence[str],
+    hero_seat: int,
+    max_slots: int = MAX_PUBLIC_ZONE_SLOTS,
+    name_to_idx: Mapping[str, int] | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    idx_map = {n: i for i, n in enumerate(card_names)} if name_to_idx is None else name_to_idx
+    if int(obs.agent.player_index) == hero_seat:
+        hero_perms, opp_perms = obs.agent_permanents, obs.opponent_permanents
+        hero_cards, opp_cards = obs.agent_cards, obs.opponent_cards
+    else:
+        hero_perms, opp_perms = obs.opponent_permanents, obs.agent_permanents
+        hero_cards, opp_cards = obs.opponent_cards, obs.agent_cards
+
+    tallies: dict[tuple[int, int], int] = {}
+    _tally_zone_cards(
+        tallies,
+        zone_id=PUBLIC_ZONE_STACK,
+        names=[str(obj.characteristics.name) for obj in obs.stack_objects if obj.characteristics is not None],
+        idx_map=idx_map,
+    )
+    _tally_zone_cards(
+        tallies,
+        zone_id=PUBLIC_ZONE_OPP_PERMANENTS,
+        names=[str(p.characteristics.name) for p in opp_perms if not bool(p.is_token)],
+        idx_map=idx_map,
+    )
+    _tally_zone_cards(
+        tallies,
+        zone_id=PUBLIC_ZONE_HERO_PERMANENTS,
+        names=[str(p.characteristics.name) for p in hero_perms if not bool(p.is_token)],
+        idx_map=idx_map,
+    )
+    gy_val, exile_val = int(ZoneEnum.GRAVEYARD), int(ZoneEnum.EXILE)
+    public_cards = (*opp_cards, *hero_cards)
+    _tally_zone_cards(
+        tallies,
+        zone_id=PUBLIC_ZONE_GRAVEYARD,
+        names=[str(c.characteristics.name) for c in public_cards if not bool(c.is_token) and int(c.zone) == gy_val],
+        idx_map=idx_map,
+    )
+    _tally_zone_cards(
+        tallies,
+        zone_id=PUBLIC_ZONE_EXILE,
+        names=[str(c.characteristics.name) for c in public_cards if not bool(c.is_token) and int(c.zone) == exile_val],
+        idx_map=idx_map,
+    )
+
+    z_cards = torch.full((max_slots,), -1, dtype=torch.int32)
+    z_ids = torch.zeros((max_slots,), dtype=torch.uint8)
+    z_counts = torch.zeros((max_slots,), dtype=torch.uint8)
+    for slot, ((zone_id, card_idx), count) in enumerate(tallies.items()):
+        if slot >= max_slots:
+            break
+        z_cards[slot] = card_idx
+        z_ids[slot] = zone_id
+        z_counts[slot] = min(255, count)
+    return z_cards, z_ids, z_counts
+
+
 def extract_public_belief_inputs(
     obs: managym.Observation, *, card_names: Sequence[str], hero_seat: int
 ) -> tuple[Tensor, Tensor, int, int]:
@@ -215,6 +299,7 @@ def build_belief_from_obs(
     prior_only: bool = False,
     prior_backend: BayesianDeckPoolPrior | None = None,
     history: BeliefHistoryBatch | None = None,
+    hidden_state: Tensor | None = None,
 ) -> tuple[BeliefState, Tensor]:
     revealed, signals, hand_sz, lib_sz = extract_public_belief_inputs(
         obs, card_names=prior.card_names, hero_seat=hero_seat
@@ -231,6 +316,7 @@ def build_belief_from_obs(
             opp_library_size=lib_sz,
             prior_backend=backend,
             history=history,
+            hidden_state=hidden_state,
         )
     else:
         state = _prior_only_belief(

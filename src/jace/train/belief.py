@@ -23,9 +23,12 @@ from torch import Tensor, nn
 
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
+    GRU_HISTORY_STEPS,
+    MAX_HISTORY_STEPS,
     BeliefNet,
     DeckScorer,
     FormatPrior,
+    HistoryMode,
     belief_loss,
     evaluate_belief_log_loss,
     fit_format_prior,
@@ -71,6 +74,7 @@ class BeliefExperimentConfig:
     sample_stride: int = 2
     max_actions: int = 600
     hidden_dim: int = 128
+    belief_history_mode: HistoryMode = "transformer"
     epochs: int = 25
     batch_size: int = 256
     lr: float = 2e-3
@@ -248,6 +252,7 @@ def _train_belief_model(
     card_encoder: PackedProgramEncoder,
     copy_limits: Tensor | None,
     hidden_dim: int,
+    history_mode: HistoryMode,
     epochs: int,
     batch_size: int,
     lr: float,
@@ -256,9 +261,13 @@ def _train_belief_model(
     t0: float,
 ) -> tuple[BeliefNet, dict[str, object]]:
     torch.manual_seed(seed)
-    model = BeliefNet(signal_dim=GAMEPLAY_SIGNAL_DIM, hidden_dim=hidden_dim, embedding=card_encoder, dropout=0.2).to(
-        device
-    )
+    model = BeliefNet(
+        signal_dim=GAMEPLAY_SIGNAL_DIM,
+        hidden_dim=hidden_dim,
+        embedding=card_encoder,
+        dropout=0.2,
+        history_mode=history_mode,
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     limits_dev = copy_limits.to(device=device) if copy_limits is not None else None
@@ -470,6 +479,7 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
     prior = fit_format_prior(cfg.format_id, catalog.card_names, catalog.train_decks)
     save_format_prior(belief_dir / "prior.pt", prior)
 
+    history_steps = GRU_HISTORY_STEPS if cfg.belief_history_mode == "gru" else MAX_HISTORY_STEPS
     _log_phase(t0, f"[2/5] Collecting {cfg.train_games} train + {cfg.val_games} held-out closed-decklist games")
     train_ds = collect_belief_dataset(
         catalog=catalog,
@@ -481,6 +491,7 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
         num_workers=cfg.collect_workers,
         max_actions=cfg.max_actions,
         sample_stride=cfg.sample_stride,
+        max_history_steps=history_steps,
     )
     val_ds = collect_belief_dataset(
         catalog=catalog,
@@ -492,6 +503,7 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
         num_workers=cfg.collect_workers,
         max_actions=cfg.max_actions,
         sample_stride=cfg.sample_stride,
+        max_history_steps=history_steps,
     )
     _log_phase(t0, f"Collected {train_ds.turns.numel()} train rows, {val_ds.turns.numel()} val rows")
 
@@ -506,13 +518,18 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
     bayes_d, bayes_h = _scale_prior_baseline(
         val_ds.deck_priors, hand_sizes=val_ds.opp_hand_sizes, lib_sizes=val_ds.opp_library_sizes
     )
-    _log_phase(t0, f"[3/5] Training BeliefNet (hidden={cfg.hidden_dim}, epochs={cfg.epochs}) on {device}")
+    _log_phase(
+        t0,
+        f"[3/5] Training BeliefNet (mode={cfg.belief_history_mode}, hidden={cfg.hidden_dim}, epochs={cfg.epochs}) "
+        f"on {device}",
+    )
     belief_net, train_info = _train_belief_model(
         train_ds=train_ds,
         val_ds=val_ds,
         card_encoder=build_program_card_encoder(catalog.card_names),
         copy_limits=prior.copy_limits,
         hidden_dim=cfg.hidden_dim,
+        history_mode=cfg.belief_history_mode,
         epochs=cfg.epochs,
         batch_size=cfg.batch_size,
         lr=cfg.lr,
@@ -542,6 +559,7 @@ def run_belief_experiment(cfg: BeliefExperimentConfig) -> dict[str, object]:
     arena_records = _run_arena_h2h(cfg, belief_dir=belief_dir, device=device)
     summary: dict[str, object] = {
         "format_id": cfg.format_id,
+        "belief_history_mode": cfg.belief_history_mode,
         "device": str(device),
         "elapsed_s": round(time.perf_counter() - t0, 1),
         "train_rows": int(train_ds.turns.numel()),
@@ -577,6 +595,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> BeliefExperimentConfig:
     parser.add_argument("--sample-stride", type=int, default=2)
     parser.add_argument("--max-actions", type=int, default=600)
     parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--belief-history-mode", choices=("transformer", "gru"), default="transformer")
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
@@ -590,6 +609,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> BeliefExperimentConfig:
     parser.add_argument("--arena-workers", type=int, default=1)
     args = parser.parse_args(list(argv) if argv is not None else None)
     worlds = tuple(int(p.strip()) for p in str(args.arena_worlds).split(",") if p.strip())
+    history_mode: HistoryMode = "gru" if args.belief_history_mode == "gru" else "transformer"
     return BeliefExperimentConfig(
         decks_path=args.decks_path,
         out_dir=args.out_dir,
@@ -601,6 +621,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> BeliefExperimentConfig:
         sample_stride=args.sample_stride,
         max_actions=args.max_actions,
         hidden_dim=args.hidden_dim,
+        belief_history_mode=history_mode,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,

@@ -42,6 +42,7 @@ from jace.forks.search import (
     SearchResult,
     build_belief_from_obs,
     extract_public_belief_inputs,
+    extract_public_zone_tokens,
     run_local_search,
 )
 from jace.policy import ObservationSpec, PolicyNet, PolicyScope, load_policy
@@ -95,6 +96,8 @@ class SearchPlayer:
         self._seed, self._step = seed, 0
         self._scope: PolicyScope | None = None
         self._history = BeliefHistoryBuffer(len(prior.card_names))
+        self._name_to_idx = {name: i for i, name in enumerate(prior.card_names)}
+        self._gru_hidden: torch.Tensor | None = None
         self._last_turn = -1
         self._last_env_id = -1
 
@@ -113,6 +116,10 @@ class SearchPlayer:
     def needs_decision_memory(self) -> bool:
         return self._obs_space.max_decision_records > 0
 
+    def _use_gru_step(self) -> bool:
+        net = self._belief_net
+        return net is not None and not self._config.prior_only and net.use_history and net.history_mode == "gru"
+
     def choose(self, env: managym.Env, obs: managym.Observation) -> tuple[int, SearchResult]:
         if self._scope is None:
             msg = "SearchPlayer must be entered as a context manager before choose()"
@@ -120,18 +127,31 @@ class SearchPlayer:
         cur_turn = int(obs.turn.turn_number)
         if id(env) != self._last_env_id or cur_turn < self._last_turn:
             self._history.reset()
+            self._gru_hidden = None
         self._last_env_id = id(env)
         self._last_turn = cur_turn
         hero_seat = int(obs.agent.player_index)
         rev_step, sig_step, h_sz, l_sz = extract_public_belief_inputs(
             obs, card_names=self._prior.card_names, hero_seat=hero_seat
         )
-        self._history.record_step(
+        public_zones = extract_public_zone_tokens(
+            obs, card_names=self._prior.card_names, hero_seat=hero_seat, name_to_idx=self._name_to_idx
+        )
+        step_input = self._history.record_step(
             revealed_counts=rev_step,
             gameplay_signals=sig_step,
             opp_hand_size=h_sz,
             opp_library_size=l_sz,
+            public_zones=public_zones,
         )
+        if self._use_gru_step() and self._belief_net is not None:
+            with torch.no_grad():
+                self._gru_hidden = self._belief_net.step_history(step_input, hidden=self._gru_hidden)
+            history_arg = None
+            hidden_arg = self._gru_hidden
+        else:
+            history_arg = self._history.to_batch()
+            hidden_arg = None
         belief, rev = build_belief_from_obs(
             obs,
             prior=self._prior,
@@ -139,7 +159,8 @@ class SearchPlayer:
             belief_net=self._belief_net,
             prior_only=self._config.prior_only,
             prior_backend=self._backend,
-            history=self._history.to_batch(),
+            history=history_arg,
+            hidden_state=hidden_arg,
         )
         self._history.record_belief(deck_copies=belief.deck_copies, hand_probs=belief.hand_probs)
         d_seed, self._step = self._seed + self._step * 1009, self._step + 1

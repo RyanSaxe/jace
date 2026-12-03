@@ -17,9 +17,11 @@ __all__ = (
     "BeliefOverride",
     "BeliefState",
     "FormatPrior",
+    "HistoryMode",
     "PriorBackendName",
 )
 
+type HistoryMode = Literal["transformer", "gru"]
 type PriorBackendName = Literal["bayesian_pool", "set_transformer"]
 
 _MATRIX_NDIM = 2

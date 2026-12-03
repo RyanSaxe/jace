@@ -15,11 +15,21 @@ from jace.belief.embeddings import (
     own_parameters,
 )
 from jace.belief.history import (
+    GRU_HISTORY_STEPS,
     HISTORY_EVENT_DIM,
     MAX_EARLIER_BELIEFS,
     MAX_HISTORY_STEPS,
+    MAX_PUBLIC_ZONE_SLOTS,
+    NUM_PUBLIC_ZONES,
+    PUBLIC_ZONE_EXILE,
+    PUBLIC_ZONE_GRAVEYARD,
+    PUBLIC_ZONE_HERO_PERMANENTS,
+    PUBLIC_ZONE_OPP_PERMANENTS,
+    PUBLIC_ZONE_STACK,
     BeliefHistoryBatch,
     BeliefHistoryBuffer,
+    BeliefHistorySnapshot,
+    PublicStepInput,
     age_encoding,
     pack_history_batches,
 )
@@ -42,16 +52,26 @@ from jace.belief.prior import (
     load_format_prior,
     save_format_prior,
 )
-from jace.belief.types import BeliefOverride, BeliefState, FormatPrior, PriorBackendName
+from jace.belief.recurrent import RecurrentHistoryEncoder
+from jace.belief.types import BeliefOverride, BeliefState, FormatPrior, HistoryMode, PriorBackendName
 
 __all__ = (
     "GAMEPLAY_SIGNAL_DIM",
+    "GRU_HISTORY_STEPS",
     "HISTORY_EVENT_DIM",
     "MAX_EARLIER_BELIEFS",
     "MAX_HISTORY_STEPS",
+    "MAX_PUBLIC_ZONE_SLOTS",
+    "NUM_PUBLIC_ZONES",
+    "PUBLIC_ZONE_EXILE",
+    "PUBLIC_ZONE_GRAVEYARD",
+    "PUBLIC_ZONE_HERO_PERMANENTS",
+    "PUBLIC_ZONE_OPP_PERMANENTS",
+    "PUBLIC_ZONE_STACK",
     "BayesianDeckPoolPrior",
     "BeliefHistoryBatch",
     "BeliefHistoryBuffer",
+    "BeliefHistorySnapshot",
     "BeliefNet",
     "BeliefOverride",
     "BeliefState",
@@ -61,9 +81,12 @@ __all__ = (
     "DeckScorer",
     "EmptyCardSetError",
     "FormatPrior",
+    "HistoryMode",
     "PolicyBeliefAuxHead",
     "PriorBackend",
     "PriorBackendName",
+    "PublicStepInput",
+    "RecurrentHistoryEncoder",
     "Scorer",
     "SetTransformerPrior",
     "age_encoding",
