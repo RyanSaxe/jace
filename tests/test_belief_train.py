@@ -1,10 +1,15 @@
 """Smoke tests for real-game `BeliefNet` and `MatchupPredictor` training CLI (`jace.train.belief`)."""
 
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 
+import pytest
 import torch
 
-from jace.collect.decks import elemental_decks
+from jace.belief import GAMEPLAY_SIGNAL_DIM, HISTORY_EVENT_DIM, MAX_HISTORY_STEPS, BeliefNet, fit_format_prior
+from jace.collect.decks import elemental_decks, load_human_deck_catalog
+from jace.eval.deals import build_human_deals
+from jace.train._belief_data import _merge_shards, _pack_shard, _worker_collect, collect_belief_dataset
 from jace.train.belief import BeliefExperimentConfig, run_belief_experiment
 from jace.train.belief_stream import BeliefStreamSpec
 from jace.train.full_data import FullDataConfig, run_full_data_training
@@ -112,3 +117,110 @@ def test_full_data_live_belief_stream_and_policy_aux_memory(tmp_path: Path) -> N
     assert any('"kind": "belief_stream"' in line for line in metrics_lines)
     assert any('"belief_policy_aux_loss"' in line for line in metrics_lines)
     assert any('"kind": "belief_eval"' in line for line in metrics_lines)
+
+
+def _count_tensors(obj: object) -> int:
+    if isinstance(obj, torch.Tensor):
+        return 1
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return sum(_count_tensors(getattr(obj, f.name)) for f in fields(obj))
+    if isinstance(obj, (list, tuple)):
+        return sum(_count_tensors(item) for item in obj)
+    if isinstance(obj, dict):
+        return sum(_count_tensors(val) for val in obj.values())
+    return 0
+
+
+def test_worker_collect_packs_constant_tensor_count_shard(tmp_path: Path) -> None:
+    decks_path = tmp_path / "tiny_decks.pt"
+    _write_tiny_deck_catalog(decks_path)
+    catalog = load_human_deck_catalog(decks_path)
+    deals = build_human_deals(catalog, split="train", count=3, seed=11, decklists="closed")
+
+    shard_one = _worker_collect((None, deals[:1], catalog.card_names, 11, 60, 2, True))
+    shard_three = _worker_collect((None, deals, catalog.card_names, 11, 60, 2, True))
+
+    assert shard_three.turns.numel() > shard_one.turns.numel() > 0
+    assert _count_tensors(shard_one) == _count_tensors(shard_three)
+    assert _count_tensors(shard_three) <= 16
+
+
+def test_collect_belief_dataset_multiworker_merges_valid_packed_shards(tmp_path: Path) -> None:
+    decks_path = tmp_path / "tiny_decks.pt"
+    _write_tiny_deck_catalog(decks_path)
+    catalog = load_human_deck_catalog(decks_path)
+    prior = fit_format_prior("tiny-test", catalog.card_names, catalog.train_decks)
+
+    ds = collect_belief_dataset(
+        catalog=catalog,
+        prior=prior,
+        split="train",
+        num_games=4,
+        seed=19,
+        num_workers=2,
+        max_actions=60,
+        sample_stride=2,
+        deterministic=True,
+    )
+    ds_repeat = collect_belief_dataset(
+        catalog=catalog,
+        prior=prior,
+        split="train",
+        num_games=4,
+        seed=19,
+        num_workers=2,
+        max_actions=60,
+        sample_stride=2,
+        deterministic=True,
+    )
+
+    n_rows = int(ds.turns.numel())
+    n_cards = len(prior.card_names)
+    assert n_rows > 0
+    assert ds.deck_priors.shape == (n_rows, n_cards)
+    assert ds.revealed_counts.shape == (n_rows, n_cards)
+    assert ds.target_deck_copies.shape == (n_rows, n_cards)
+    assert ds.target_hand_copies.shape == (n_rows, n_cards)
+    assert ds.gameplay_signals.shape == (n_rows, GAMEPLAY_SIGNAL_DIM)
+    assert ds.opp_hand_sizes.shape == (n_rows,)
+    assert ds.opp_library_sizes.shape == (n_rows,)
+    assert ds.opp_hand_sizes.dtype == torch.int64
+    assert ds.opp_library_sizes.dtype == torch.int64
+    assert ds.turns.dtype == torch.int64
+    assert ds.history is not None
+    assert ds.history.events.shape == (n_rows, MAX_HISTORY_STEPS, HISTORY_EVENT_DIM)
+    assert ds.history.card_ids.shape == (n_rows, MAX_HISTORY_STEPS)
+    assert ds.history.mask.shape == (n_rows, MAX_HISTORY_STEPS)
+    assert ds.history.mask.dtype == torch.bool
+    assert ds.history.earlier_deck is None
+    assert ds.matchup_my_decks.shape == (8, n_cards)
+    assert ds.matchup_opp_decks.shape == (8, n_cards)
+    assert ds.matchup_outcomes.shape == (8,)
+
+    assert torch.equal(ds.revealed_counts, ds_repeat.revealed_counts)
+    assert torch.equal(ds.turns, ds_repeat.turns)
+    assert ds_repeat.history is not None
+    assert torch.equal(ds.history.events, ds_repeat.history.events)
+
+    model = BeliefNet(signal_dim=GAMEPLAY_SIGNAL_DIM, hidden_dim=16)
+    pred_deck, pred_hand = model(
+        ds.deck_priors[:4],
+        ds.revealed_counts[:4],
+        ds.gameplay_signals[:4],
+        ds.opp_hand_sizes[:4],
+        ds.opp_library_sizes[:4],
+        copy_limits=prior.copy_limits,
+        history=ds.history.slice_rows(torch.arange(4)),
+    )
+    assert pred_deck.shape == (4, n_cards)
+    assert pred_hand.shape == (4, n_cards)
+
+    # Empty worker shards merge cleanly alongside non-empty shards; all-empty raises.
+    deals = build_human_deals(catalog, split="train", count=1, seed=19, decklists="closed")
+    non_empty = _worker_collect((None, deals, catalog.card_names, 19, 60, 2, True))
+    empty = _pack_shard((), (), num_cards=n_cards)
+    merged = _merge_shards((empty, non_empty), prior=prior, seed=19)
+    assert merged.turns.numel() == non_empty.turns.numel()
+    assert merged.history is not None
+    with pytest.raises(RuntimeError, match="zero decision rows"):
+        _merge_shards((empty,), prior=prior, seed=19)
