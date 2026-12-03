@@ -1,18 +1,21 @@
 """Remote bootstrap, detached launch, and transfer helpers for `scripts/colab_run.py`.
 
 Defines the Colab launcher configuration and command protocols (`ColabRunConfig`,
-`CommandResult`, `CommandRunner`), remote bootstrap/launch/poll code generation,
-gzipped SSH stdin and chunked SHA-256 uploads, incremental checkpoint/games/forensics
-downloads, and dry-run plan formatting.
+`CommandResult`, `CommandRunner`), remote bootstrap/launch/poll code generation with
+`/proc/{pid}/status` zombie detection (`is_proc_status_alive`), gzipped SSH stdin and
+chunked SHA-256 uploads, fast gzipped SSH tar sync (`sync_tar_ssh`), incremental
+checkpoint/games/forensics downloads, and dry-run plan formatting.
 """
 
 from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import logging
 import shlex
 import subprocess
+import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -27,6 +30,7 @@ __all__ = (
     "DEFAULT_EVAL_STALL_TIMEOUT_S",
     "DEFAULT_EXPERIMENT",
     "DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES",
+    "DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES",
     "DEFAULT_MAX_STALL_RESTARTS",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_REPO_URL",
@@ -58,6 +62,7 @@ __all__ = (
     "incremental_snapshot_targets",
     "is_checkpoint_artifact",
     "is_checkpoint_artifact_name",
+    "is_proc_status_alive",
     "is_sync_artifact",
     "list_remote_artifacts",
     "planned_commands",
@@ -70,6 +75,7 @@ __all__ = (
     "shift_seed_args",
     "sync_metrics_only",
     "sync_once",
+    "sync_tar_ssh",
     "sync_targets",
     "upload_file",
     "upload_resume_files",
@@ -82,11 +88,12 @@ GPU_CHOICES: tuple[GpuKind, ...] = ("T4", "L4", "G4", "A100", "H100")
 HIGH_MEM_SUPPORTED_GPUS: frozenset[GpuKind] = frozenset({"T4", "L4"})
 DEFAULT_REPO_URL = "https://github.com/RyanSaxe/jace.git"
 DEFAULT_EXPERIMENT = "colab"
-DEFAULT_POLL_INTERVAL_S = 300
+DEFAULT_POLL_INTERVAL_S = 120
 DEFAULT_SYNC_INTERVAL_S = 900
 DEFAULT_STALL_TIMEOUT_S = 180
 DEFAULT_EVAL_STALL_TIMEOUT_S = 1800
 DEFAULT_MAX_STALL_RESTARTS = 20
+DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 10
 DEFAULT_UPLOAD_CHUNK_BYTES = 48 * 1024 * 1024
 DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
 
@@ -118,6 +125,7 @@ _KILL_REMOTE_TRAIN = (
 class CommandResult:
     returncode: int
     stdout: str = ""
+    stdout_bytes: bytes = b""
 
 
 class CommandRunner(Protocol):
@@ -128,6 +136,7 @@ class CommandRunner(Protocol):
         check: bool = True,
         input_text: str | None = None,
         input_bytes: bytes | None = None,
+        capture_bytes: bool = False,
         timeout: float | None = None,
     ) -> CommandResult: ...
 
@@ -149,12 +158,14 @@ class ColabRunConfig:
     stall_timeout_s: int = DEFAULT_STALL_TIMEOUT_S
     eval_stall_timeout_s: int = DEFAULT_EVAL_STALL_TIMEOUT_S
     max_stall_restarts: int = DEFAULT_MAX_STALL_RESTARTS
+    max_consecutive_poll_failures: int = DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES
     upload_chunk_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES
     gzip_upload_threshold_bytes: int = DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES
     reuse_session: bool = False
     keep_vm: bool = False
     dry_run: bool = False
     preflight_first: bool = False
+    tar_sync: bool = False
     extra_args: tuple[str, ...] = ()
 
 
@@ -332,24 +343,33 @@ def remote_launch_code(
     )
 
 
+def is_proc_status_alive(status_text: str) -> bool:
+    for line in status_text.splitlines():
+        if line.startswith("State:"):
+            state = line.removeprefix("State:").strip()
+            return bool(state) and state[0] not in {"Z", "X"}
+    return False
+
+
 def remote_poll_code(remote_run_dir_path: str) -> str:
     metrics_path = f"{remote_run_dir_path}/metrics.jsonl"
     checkpoints_path = f"{remote_run_dir_path}/checkpoints"
     return (
-        "import json, os, pathlib, subprocess\n"
+        "import json, pathlib, subprocess\n"
         f"pid_file, exit_file = pathlib.Path({REMOTE_PID_FILE!r}), pathlib.Path({REMOTE_EXIT_FILE!r})\n"
         "pid = int(pid_file.read_text().strip()) if pid_file.exists() else -1\n"
         "alive = False\n"
         "if pid > 0:\n"
-        "    try:\n"
-        "        os.kill(pid, 0)\n"
-        '        stat = subprocess.check_output(["ps", "-p", str(pid), "-o", "stat="]).decode().strip()\n'
-        '        alive = bool(stat) and "Z" not in stat\n'
-        "    except Exception:\n"
-        "        alive = False\n"
+        "    st = pathlib.Path(f'/proc/{pid}/status')\n"
+        "    if st.exists():\n"
+        "        txt = st.read_text(errors='replace')\n"
+        "        alive = ('State:\\tZ' not in txt) and ('State: Z' not in txt) and ('State:\\tX' not in txt)\n"
         "exit_code = exit_file.read_text().strip() if exit_file.exists() else ''\n"
-        'gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu",'
+        "try:\n"
+        '    gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu",'
         ' "--format=csv,noheader"]).decode().strip()\n'
+        "except Exception:\n"
+        '    gpu = "unavailable"\n'
         f"mp = pathlib.Path({metrics_path!r})\n"
         "lines = mp.read_text().splitlines() if mp.exists() and mp.stat().st_size else []\n"
         'last = lines[-1][:140] if lines else ""\n'
@@ -620,14 +640,60 @@ def incremental_snapshot_targets(
     return targets
 
 
+def _tar_sync_command(session: str, *, remote_run_dir_path: str, full: bool) -> tuple[str, ...]:
+    excludes = (
+        "--exclude='*.tmp' --exclude='*.partial'"
+        if full
+        else "--exclude='*.tmp' --exclude='*.partial' "
+        "--exclude='checkpoints/weights-u*.pt' --exclude='checkpoints/iter-*.safetensors'"
+    )
+    remote_q = shlex.quote(remote_run_dir_path)
+    log_q = shlex.quote(REMOTE_LOG_FILE)
+    remote_cmd = (
+        f"mkdir -p {remote_q} && "
+        f"cp -f {log_q} {remote_q}/job.log 2>/dev/null || true && "
+        f"tar --warning=no-file-changed {excludes} -C {remote_q} -czf - ."
+    )
+    return (*COLAB_CMD, "ssh", "-s", session, "--", "bash", "-lc", remote_cmd)
+
+
+def sync_tar_ssh(
+    cfg: ColabRunConfig,
+    *,
+    remote_run_dir_path: str,
+    runner: CommandRunner,
+    full: bool = False,
+) -> bool:
+    cfg.backup_dir.mkdir(parents=True, exist_ok=True)
+    cmd = _tar_sync_command(cfg.session, remote_run_dir_path=remote_run_dir_path, full=full)
+    try:
+        result = runner(cmd, check=False, capture_bytes=True, timeout=TRANSFER_TIMEOUT_S)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        _LOGGER.warning("gzip SSH tar sync failed for %s: %s", remote_run_dir_path, exc)
+        return False
+    if result.returncode not in {0, 1} or not result.stdout_bytes:
+        _LOGGER.warning("gzip SSH tar sync returned exit=%d bytes=%d", result.returncode, len(result.stdout_bytes))
+        return False
+    try:
+        with tarfile.open(fileobj=io.BytesIO(result.stdout_bytes), mode="r:gz") as archive:
+            archive.extractall(path=cfg.backup_dir, filter="data")
+    except (tarfile.TarError, OSError) as exc:
+        _LOGGER.warning("failed to extract gzip SSH tar archive into %s: %s", cfg.backup_dir, exc)
+        return False
+    return True
+
+
 def sync_once(
     cfg: ColabRunConfig,
     *,
     remote_run_dir: str,
     runner: CommandRunner,
     snapshot_names: Sequence[str] | set[str] = (),
+    full: bool = False,
 ) -> None:
     (cfg.backup_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+    if cfg.tar_sync and sync_tar_ssh(cfg, remote_run_dir_path=remote_run_dir, runner=runner, full=full):
+        return
     remote_artifacts = list_remote_artifacts(cfg, remote_run_dir_path=remote_run_dir, runner=runner)
     targets = [
         *sync_targets(cfg.backup_dir, remote_run_dir_path=remote_run_dir),
@@ -728,10 +794,13 @@ def planned_commands(cfg: ColabRunConfig, *, remote_run_dir_path: str, remote_sc
     commands.append((*COLAB_CMD, "ssh", "-s", cfg.session, "--", "bash", "-lc", remote_script))
     commands.append((*COLAB_CMD, "exec", "-s", cfg.session, "--timeout", str(REMOTE_EXEC_TIMEOUT_S)))
     commands.append((*COLAB_CMD, "exec", "-s", cfg.session, "--timeout", str(REMOTE_EXEC_TIMEOUT_S)))
-    commands.extend(
-        (*COLAB_CMD, "download", "-s", cfg.session, remote_path, str(local_path))
-        for remote_path, local_path in sync_targets(cfg.backup_dir, remote_run_dir_path=remote_run_dir_path)
-    )
+    if cfg.tar_sync:
+        commands.append(_tar_sync_command(cfg.session, remote_run_dir_path=remote_run_dir_path, full=True))
+    else:
+        commands.extend(
+            (*COLAB_CMD, "download", "-s", cfg.session, remote_path, str(local_path))
+            for remote_path, local_path in sync_targets(cfg.backup_dir, remote_run_dir_path=remote_run_dir_path)
+        )
     if not cfg.keep_vm:
         commands.append((*COLAB_CMD, "stop", "-s", cfg.session))
         commands.append((*COLAB_CMD, "usage"))

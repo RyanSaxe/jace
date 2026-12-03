@@ -21,6 +21,7 @@ from jace.belief.history import HISTORY_EVENT_DIM, BeliefHistoryBatch, age_encod
 from jace.belief.prior import BayesianDeckPoolPrior, PriorBackend, SetTransformerPrior
 from jace.belief.project import project_belief_overrides
 from jace.belief.types import BeliefState, FormatPrior, PriorBackendName
+from jace.cards import PackedProgramEncoder
 from jace.modules import encode_real, transformer
 
 __all__ = (
@@ -360,23 +361,30 @@ def infer_belief_state(
     )
 
 
-def _freeze_embedding_for_checkpoint(model: BeliefNet) -> tuple[Tensor | None, dict[str, Tensor]]:
+def _freeze_embedding_for_checkpoint(
+    model: BeliefNet,
+) -> tuple[Tensor | None, dict[str, Tensor], dict[str, Tensor] | None]:
     raw_state = model.state_dict()
     if model.embedding is None:
-        return None, raw_state
+        return None, raw_state, None
     if isinstance(model.embedding, CardTable):
-        return model.embedding.table.detach().cpu(), raw_state
+        return model.embedding.table.detach().cpu(), raw_state, None
     with torch.no_grad():
         card_ids = torch.arange(model.embedding.cards, device=model.embedding.device, dtype=torch.int64)
         frozen = model.embedding(card_ids).detach().cpu()
+    program_state = (
+        {k: v.detach().cpu() for k, v in model.embedding.state_dict().items()}
+        if isinstance(model.embedding, PackedProgramEncoder)
+        else None
+    )
     cleaned = {k: v for k, v in raw_state.items() if not k.startswith("embedding.")}
     cleaned["embedding.table"] = frozen
-    return frozen, cleaned
+    return frozen, cleaned, program_state
 
 
 def save_belief_net(path: Path, model: BeliefNet) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    card_table, state_dict = _freeze_embedding_for_checkpoint(model)
+    card_table, state_dict, program_state = _freeze_embedding_for_checkpoint(model)
     payload: dict[str, object] = {
         "signal_dim": model.signal_dim,
         "hidden_dim": model.hidden_dim,
@@ -387,6 +395,8 @@ def save_belief_net(path: Path, model: BeliefNet) -> None:
         "card_table": card_table,
         "state_dict": state_dict,
     }
+    if program_state is not None:
+        payload["program_encoder_state"] = program_state
     tmp_path = path.with_suffix(f"{path.suffix}.tmp")
     torch.save(payload, tmp_path)
     tmp_path.replace(path)

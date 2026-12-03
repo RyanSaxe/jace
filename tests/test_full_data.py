@@ -9,6 +9,8 @@ atomic checkpoint-resume round-trips on tiny models.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -30,13 +32,22 @@ from jace.collect.decks import (
     top_card_pool,
 )
 from jace.collect.pool import MultiProcessCollector, WorkerPoolConfig
+from jace.eval.cross_set import CrossSetEvalResult
 from jace.eval.deals import build_deals, build_human_deals, elemental_decks
 from jace.modules import default_device_name, device_named
+from jace.policy import load_policy
 from jace.rl.diagnostics import GradientAgreementTracker, snapshot_win_rate
 from jace.rl.ema import EmaWeights
 from jace.rl.pool import SnapshotPool
 from jace.storage.gameplay import create_run, load_resume_state, save_policy_checkpoint, save_resume_state
-from jace.train.full_data import FullDataConfig, _evaluate_full_data
+from jace.train.full_data import (
+    FullDataConfig,
+    _evaluate_full_data,
+    _handle_eval_or_resume,
+    _parse_args,
+    _run_cross_set_eval,
+    should_run_cross_set_eval,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -280,3 +291,268 @@ def test_evaluate_full_data_logs_live_scores_only_when_ema_active(tmp_path: Path
     assert "ensemble_held_out_det_win_rate" in rows[1]
     assert 0.0 <= rows[1]["live_held_out_det_win_rate"] <= 1.0
     assert 0.0 <= rows[1]["ensemble_held_out_det_win_rate"] <= 1.0
+
+
+def test_cross_set_eval_config_defaults_and_cli_overrides(tmp_path: Path) -> None:
+    base_argv = [
+        "--runs-dir",
+        str(tmp_path / "runs"),
+        "--run-id",
+        "r-fdn",
+        "--decks-path",
+        str(tmp_path / "decks.pt"),
+    ]
+    default_cfg = _parse_args(base_argv)
+    assert default_cfg.cross_set_eval_set == "FDN"
+    assert default_cfg.cross_set_eval_every == 200
+    assert default_cfg.cross_set_eval_deals == 100
+    assert default_cfg.cross_set_eval_deck_count == 40
+    assert default_cfg.cross_set_eval_seed == 9901
+
+    disabled_cfg = _parse_args([*base_argv, "--cross-set-eval-every", "0"])
+    assert disabled_cfg.cross_set_eval_every == 0
+
+    custom_cfg = _parse_args(
+        [
+            *base_argv,
+            "--cross-set-eval-set",
+            "ECL",
+            "--cross-set-eval-every",
+            "50",
+            "--cross-set-eval-deals",
+            "25",
+            "--cross-set-eval-deck-count",
+            "20",
+            "--cross-set-eval-seed",
+            "1234",
+        ]
+    )
+    assert custom_cfg.cross_set_eval_set == "ECL"
+    assert custom_cfg.cross_set_eval_every == 50
+    assert custom_cfg.cross_set_eval_deals == 25
+    assert custom_cfg.cross_set_eval_deck_count == 20
+    assert custom_cfg.cross_set_eval_seed == 1234
+
+
+def test_should_run_cross_set_eval_schedule(tmp_path: Path) -> None:
+    base = FullDataConfig(
+        runs_dir=tmp_path,
+        experiment="exp",
+        run_id="sched",
+        decks_path=tmp_path / "decks.pt",
+        updates=500,
+    )
+    assert not should_run_cross_set_eval(0, cfg=base)
+    assert not should_run_cross_set_eval(1, cfg=base)
+    assert not should_run_cross_set_eval(199, cfg=base)
+    assert should_run_cross_set_eval(200, cfg=base)
+    assert should_run_cross_set_eval(400, cfg=base)
+    assert should_run_cross_set_eval(500, cfg=base)
+
+    # Short smoke runs (< cross_set_eval_every) never trigger unless every divides them.
+    smoke = FullDataConfig(
+        runs_dir=tmp_path,
+        experiment="exp",
+        run_id="smoke",
+        decks_path=tmp_path / "decks.pt",
+        updates=2,
+    )
+    assert not should_run_cross_set_eval(0, cfg=smoke)
+    assert not should_run_cross_set_eval(1, cfg=smoke)
+    assert not should_run_cross_set_eval(2, cfg=smoke)
+
+    # Disable via every=0 or empty set code.
+    disabled_every = FullDataConfig(
+        runs_dir=tmp_path,
+        experiment="exp",
+        run_id="dis-every",
+        decks_path=tmp_path / "decks.pt",
+        updates=400,
+        cross_set_eval_every=0,
+    )
+    assert not should_run_cross_set_eval(200, cfg=disabled_every)
+    assert not should_run_cross_set_eval(400, cfg=disabled_every)
+
+    disabled_set = FullDataConfig(
+        runs_dir=tmp_path,
+        experiment="exp",
+        run_id="dis-set",
+        decks_path=tmp_path / "decks.pt",
+        updates=400,
+        cross_set_eval_set="  ",
+    )
+    assert not should_run_cross_set_eval(200, cfg=disabled_set)
+    assert not should_run_cross_set_eval(400, cfg=disabled_set)
+
+
+_SAMPLE_CROSS_SET_RESULT = CrossSetEvalResult(
+    set_code="FDN",
+    unique_set_cards=145,
+    deck_count=40,
+    model_a="fake",
+    model_b="heuristic",
+    deals=100,
+    seed=9901,
+    wins_a=116,
+    losses_a=84,
+    draws=0,
+    games=200,
+    sweeps_a=38,
+    sweeps_b=22,
+    splits=40,
+    win_rate_a=0.58,
+    ci95_low=0.5123,
+    ci95_high=0.6477,
+    los_a=0.9876,
+    paired_diff=0.16,
+    ms_per_decision_a=1.2346,
+    ms_per_decision_b=0.456,
+)
+
+
+def test_cross_set_eval_reuses_ckpt_and_falls_back_to_temp_ema_ckpt(tmp_path: Path) -> None:
+    agent, obs_space = build_agent(hidden_dim=16, attention_layers=1)
+    ema = EmaWeights(agent, decay=0.99)
+    # Diverge live weights from EMA so we can verify the temp checkpoint carries EMA weights.
+    with torch.no_grad():
+        for param in agent.parameters():
+            param.add_(1.5)
+    expected_ema_agent = build_agent(hidden_dim=16, attention_layers=1)[0]
+    ema.copy_to(expected_ema_agent)
+
+    layout = create_run(runs_dir=tmp_path, experiment="exp", run_id="cross-set", config={"ok": True})
+    cfg = FullDataConfig(
+        runs_dir=tmp_path,
+        experiment="exp",
+        run_id="cross-set",
+        decks_path=tmp_path / "decks.pt",
+        updates=250,
+        eval_every=40,
+        eval_workers=3,
+        ema=0.99,
+        cross_set_eval_set="FDN",
+        cross_set_eval_every=50,
+        cross_set_eval_deals=100,
+        cross_set_eval_deck_count=40,
+        cross_set_eval_seed=9901,
+    )
+
+    calls: list[dict[str, object]] = []
+    temp_weight_matches_ema: list[bool] = []
+
+    def fake_eval(model_a: str, **kwargs: object) -> CrossSetEvalResult:
+        ckpt = tmp_path.__class__(model_a)
+        assert ckpt.is_file()
+        loaded, _ = load_policy(ckpt)
+        first_key = next(iter(expected_ema_agent.state_dict()))
+        temp_weight_matches_ema.append(
+            bool(torch.allclose(loaded.state_dict()[first_key], expected_ema_agent.state_dict()[first_key]))
+        )
+        calls.append({"model_a": model_a, **kwargs})
+        return replace(
+            _SAMPLE_CROSS_SET_RESULT,
+            model_a=model_a,
+            set_code=str(kwargs["set_code"]),
+            deals=int(str(kwargs["deals"])),
+            deck_count=int(str(kwargs["deck_count"])),
+            seed=int(str(kwargs["seed"])),
+        )
+
+    # Case 1: unaligned iteration 50 uses a temp EMA checkpoint without polluting checkpoints/.
+    _run_cross_set_eval(
+        agent,
+        obs_space=obs_space,
+        layout=layout,
+        iteration=50,
+        cfg=cfg,
+        ema_weights=ema,
+        ckpt_path=None,
+        eval_fn=fake_eval,
+    )
+    assert not layout.checkpoint_path(50).exists()
+    assert temp_weight_matches_ema == [True]
+    assert not tmp_path.__class__(str(calls[0]["model_a"])).exists()
+
+    # Case 2: aligned iteration 200 reuses the existing saved checkpoint directly.
+    saved_ckpt, _ = save_policy_checkpoint(expected_ema_agent, obs_space=obs_space, layout=layout, iteration=200)
+    _run_cross_set_eval(
+        agent,
+        obs_space=obs_space,
+        layout=layout,
+        iteration=200,
+        cfg=cfg,
+        ema_weights=ema,
+        ckpt_path=saved_ckpt,
+        eval_fn=fake_eval,
+    )
+    assert calls[1]["model_a"] == str(saved_ckpt)
+    assert calls[1]["model_b"] == "heuristic"
+    assert calls[1]["num_workers"] == 3
+    assert calls[1]["deterministic"] is True
+
+    rows = [json.loads(line) for line in layout.metrics_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert rows[1] == {
+        "kind": "cross_set_eval",
+        "update": 200,
+        "set_code": "FDN",
+        "win_rate_vs_heuristic": 0.58,
+        "ci95_low": 0.5123,
+        "ci95_high": 0.6477,
+        "sweeps_won": 38,
+        "sweeps_lost": 22,
+        "splits": 40,
+        "los": 0.9876,
+        "deals": 100,
+        "deck_count": 40,
+        "unique_set_cards": 145,
+        "ms_per_decision": 1.235,
+    }
+
+
+def test_handle_eval_or_resume_wires_cross_set_eval_schedule(tmp_path: Path) -> None:
+    agent, obs_space = build_agent(hidden_dim=16, attention_layers=1)
+    optimizer = torch.optim.Adam(agent.parameters(), lr=1e-3)
+    layout = create_run(runs_dir=tmp_path, experiment="exp", run_id="wire", config={"ok": True})
+    cfg = FullDataConfig(
+        runs_dir=tmp_path,
+        experiment="exp",
+        run_id="wire",
+        decks_path=tmp_path / "decks.pt",
+        updates=250,
+        eval_every=40,
+        resume_save_every=0,
+        cross_set_eval_every=200,
+    )
+    eval_iters: list[int] = []
+    cross_calls: list[tuple[int, Path | None]] = []
+
+    def fake_run_eval(*, iteration: int, record_games: bool) -> dict[str, object]:
+        _ = record_games
+        eval_iters.append(iteration)
+        save_policy_checkpoint(agent, obs_space=obs_space, layout=layout, iteration=iteration)
+        return {"iteration": iteration}
+
+    def fake_cross_set(*, iteration: int, ckpt_path: Path | None) -> CrossSetEvalResult:
+        cross_calls.append((iteration, ckpt_path))
+        return _SAMPLE_CROSS_SET_RESULT
+
+    for step in (40, 100, 200, 250):
+        _handle_eval_or_resume(
+            step,
+            cfg=cfg,
+            layout=layout,
+            agent=agent,
+            optimizer=optimizer,
+            pool=None,
+            ema_weights=None,
+            run_eval=partial(fake_run_eval),
+            run_cross_set_eval=fake_cross_set,
+            belief_trainer=None,
+        )
+
+    assert eval_iters == [40, 200, 250]
+    assert cross_calls == [
+        (200, layout.checkpoint_path(200)),
+        (250, layout.checkpoint_path(250)),
+    ]

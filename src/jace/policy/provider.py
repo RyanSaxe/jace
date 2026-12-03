@@ -80,6 +80,8 @@ class _JacePolicySession:
 class JacePolicy:
     def __init__(self, checkpoint_path: Path, *, deterministic: bool = False) -> None:
         resolved = checkpoint_path.resolve()
+        if resolved.is_dir() and (resolved / "policy.safetensors").is_file():
+            resolved = resolved / "policy.safetensors"
         if not resolved.is_file():
             msg = f"jace policy checkpoint not found: {resolved}"
             raise ValueError(msg)

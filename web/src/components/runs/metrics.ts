@@ -45,9 +45,13 @@ const ACRONYMS = new Set([
   "sps",
   "std",
   "se",
+  "fdn",
+  "tla",
+  "los",
 ]);
 const DEFAULT_BUCKET_ORDER = [
   "eval_win",
+  "eval_cross_set",
   "eval_forensics",
   "train_entropy",
   "train_clip",
@@ -162,6 +166,7 @@ export function discoverNumericKeys(points: MetricPoint[]): string[] {
 function metricPriorityScore(metric: DiscoveredMetric): number {
   const k = metric.key.toLowerCase();
   if (metric.source === "eval") {
+    if (k.startsWith("cross_set_") && isWinRateKey(k)) return 12;
     if (isWinRateKey(k)) return 10;
     if (/(rate|pct|percent|acc)/i.test(k)) return 20;
     return 65;
@@ -220,6 +225,7 @@ export function discoverCatalogMetrics(args: {
 function metricBucket(metric: DiscoveredMetric): string {
   const k = metric.key.toLowerCase();
   if (metric.source === "eval") {
+    if (k.startsWith("cross_set_") && isWinRateKey(k)) return "eval_cross_set";
     if (isWinRateKey(k)) return "eval_win";
     if (/missed_land|land|mull|error|blunder/i.test(k)) return "eval_forensics";
     return "eval_other";

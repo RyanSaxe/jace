@@ -14,9 +14,11 @@ from __future__ import annotations
 import ast
 import gzip
 import hashlib
+import io
 import logging
 import os
 import subprocess
+import tarfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -24,14 +26,18 @@ import pytest
 
 from _colab_remote import sync_once
 from colab_run import (
+    DEFAULT_POLL_INTERVAL_S,
     ColabRunConfig,
     CommandResult,
     GpuKind,
+    _StallTracker,
     build_remote_script,
     format_dry_run_plan,
+    is_proc_status_alive,
     main,
     provision_command,
     remote_launch_code,
+    remote_poll_code,
     run_colab_training,
 )
 
@@ -58,6 +64,7 @@ class _RecordingRunner:
         remote_sha_status: str = "SHA_MISSING",
         remote_artifacts: Sequence[tuple[str, int]] = (),
         exec_responses: Sequence[CommandResult | Exception] = (CommandResult(0, "ALIVE=False EXIT=0\n"),),
+        tar_response: CommandResult | Exception | None = None,
     ) -> None:
         self.calls: list[_Call] = []
         self._fail_on_subcommand = fail_on_subcommand
@@ -65,6 +72,7 @@ class _RecordingRunner:
         self._remote_sha_status = remote_sha_status
         self._remote_artifacts = tuple(remote_artifacts)
         self._exec_responses = list(exec_responses)
+        self._tar_response = tar_response
 
     def __call__(
         self,
@@ -73,6 +81,7 @@ class _RecordingRunner:
         check: bool = True,
         input_text: str | None = None,
         input_bytes: bytes | None = None,
+        capture_bytes: bool = False,
         timeout: float | None = None,
     ) -> CommandResult:
         cmd = tuple(args)
@@ -80,6 +89,10 @@ class _RecordingRunner:
         subcommand = cmd[4] if len(cmd) > 4 else ""
         if self._fail_gzip_ssh and subcommand == "ssh" and input_bytes is not None:
             raise subprocess.CalledProcessError(returncode=255, cmd=cmd)
+        if capture_bytes and subcommand == "ssh" and self._tar_response is not None:
+            if isinstance(self._tar_response, Exception):
+                raise self._tar_response
+            return self._tar_response
         if self._fail_on_subcommand == subcommand:
             raise subprocess.CalledProcessError(returncode=1, cmd=cmd)
         if subcommand == "exec":
@@ -724,3 +737,125 @@ def test_incremental_sync_downloads_new_games_and_forensics_without_redownloadin
     sync_once(fresh_cfg, remote_run_dir=remote_dir, runner=fresh_runner)
     assert (fresh_backup / "games").is_dir()
     assert (fresh_backup / "forensics").is_dir()
+
+
+def test_stall_tracker_ignores_empty_and_failed_polls_until_limit(tmp_path: Path) -> None:
+    decks = _make_decks(tmp_path)
+    cfg = ColabRunConfig(
+        session="empty-poll-test",
+        decks_path=decks,
+        backup_dir=tmp_path / "backup",
+        run_id="r-empty",
+        poll_interval_s=0,
+        sync_interval_s=0,
+        stall_timeout_s=50,
+        max_stall_restarts=2,
+        max_consecutive_poll_failures=3,
+    )
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 100.0
+        return now[0]
+
+    runner = _RecordingRunner()
+    tracker = _StallTracker(last_lines=None, last_progress=0.0, eval_every=40)
+
+    # Establish healthy progress at LINES=5.
+    assert (
+        tracker.observe("ALIVE=True LINES=5\n", cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=clock) is None
+    )
+    assert tracker.last_lines == 5
+
+    # Two empty/garbage polls advance clock well past stall_timeout_s=50 without falsely restarting!
+    assert tracker.observe("", cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=clock) is None
+    assert (
+        tracker.observe("ssh: transient error\n", cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=clock) is None
+    )
+    assert tracker.restarts == 0
+    assert tracker.consecutive_poll_failures == 2
+    assert runner.calls == []
+
+    # A healthy poll resets consecutive_poll_failures back to 0.
+    assert (
+        tracker.observe("ALIVE=True LINES=6\n", cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=clock) is None
+    )
+    assert tracker.consecutive_poll_failures == 0
+    assert tracker.last_lines == 6
+
+    # Reaching max_consecutive_poll_failures=3 exits with code 1 (and still never triggers stall restart).
+    assert tracker.observe("", cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=clock) is None
+    assert tracker.observe("", cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=clock) is None
+    assert tracker.observe("", cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=clock) == 1
+    assert tracker.restarts == 0
+
+
+def test_zombie_detection_via_proc_status_and_remote_poll_code() -> None:
+    assert DEFAULT_POLL_INTERVAL_S == 120
+    assert is_proc_status_alive("Name:\tpython\nState:\tR (running)\nPid:\t42\n") is True
+    assert is_proc_status_alive("Name:\tpython\nState:\tS (sleeping)\nPid:\t42\n") is True
+    assert is_proc_status_alive("Name:\tpython\nState:\tZ (zombie)\nPid:\t42\n") is False
+    assert is_proc_status_alive("Name:\tpython\nState: Z (zombie)\nPid:\t42\n") is False
+    assert is_proc_status_alive("Name:\tpython\nState:\tX (dead)\nPid:\t42\n") is False
+    assert is_proc_status_alive("") is False
+
+    poll_code = remote_poll_code("/content/runs/colab/r1")
+    ast.parse(poll_code)
+    assert "/proc/{pid}/status" in poll_code
+    assert "State:\\tZ" in poll_code
+    assert "State: Z" in poll_code
+    assert '["ps",' not in poll_code
+
+
+def _build_tar_gz_bytes(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+        for rel_name, payload in files.items():
+            info = tarfile.TarInfo(name=rel_name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+def test_gzip_ssh_tar_sync_extracts_artifacts_and_falls_back_on_error(tmp_path: Path) -> None:
+    decks = _make_decks(tmp_path)
+    backup_dir = tmp_path / "backup-tar"
+    tar_bytes = _build_tar_gz_bytes(
+        {
+            "metrics.jsonl": b'{"update": 1}\n',
+            "config.json": b'{"run_id": "tar-test"}\n',
+            "job.log": b"training ok\n",
+        }
+    )
+    runner = _RecordingRunner(tar_response=CommandResult(0, stdout_bytes=tar_bytes))
+    cfg = ColabRunConfig(
+        session="tar-sess",
+        decks_path=decks,
+        backup_dir=backup_dir,
+        run_id="tar-test",
+        poll_interval_s=0,
+        sync_interval_s=0,
+        tar_sync=True,
+    )
+    sync_once(cfg, remote_run_dir="/content/runs/colab/tar-test", runner=runner, full=False)
+    assert (backup_dir / "metrics.jsonl").read_text(encoding="utf-8") == '{"update": 1}\n'
+    assert (backup_dir / "job.log").read_text(encoding="utf-8") == "training ok\n"
+    ssh_cmds = [call.cmd[-1] for call in runner.calls if call.cmd[4] == "ssh"]
+    assert len(ssh_cmds) == 1
+    assert "--exclude='checkpoints/weights-u*.pt'" in ssh_cmds[0]
+    assert [call for call in runner.calls if call.cmd[4] == "download"] == []
+
+    # Final full=True sync includes checkpoints.
+    full_runner = _RecordingRunner(tar_response=CommandResult(0, stdout_bytes=tar_bytes))
+    sync_once(cfg, remote_run_dir="/content/runs/colab/tar-test", runner=full_runner, full=True)
+    full_ssh = [call.cmd[-1] for call in full_runner.calls if call.cmd[4] == "ssh"]
+    assert "--exclude='checkpoints/weights-u*.pt'" not in full_ssh[0]
+
+    # SSH error falls back cleanly to colab download.
+    fallback_runner = _RecordingRunner(tar_response=subprocess.TimeoutExpired(cmd=("colab", "ssh"), timeout=60.0))
+    sync_once(cfg, remote_run_dir="/content/runs/colab/tar-test", runner=fallback_runner, full=True)
+    assert any(call.cmd[4] == "download" for call in fallback_runner.calls)
+
+    # Dry-run plan reflects --tar-sync.
+    plan = format_dry_run_plan(cfg)
+    assert "tar --warning=no-file-changed" in plan

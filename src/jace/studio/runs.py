@@ -31,10 +31,18 @@ __all__ = (
 
 _EVAL_FILE_RE = re.compile(r"^eval-iter-(\d+)\.jsonl$")
 _CKPT_ITER_RE = re.compile(r"iter-(\d+)")
+_SET_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _MIN_NESTED_PARTS = 2
 _RUNNING_STALE_SECONDS = 1800.0
 _MAX_TAG_STR_LEN = 64
 _INDEX_METRIC_KEYS = frozenset({"update", "iteration", "kind", "step", "timestamp"})
+_CROSS_SET_METRIC_FIELDS: tuple[tuple[str, str], ...] = (
+    ("win_rate_vs_heuristic", "win_rate"),
+    ("ci95_low", "ci_low"),
+    ("ci95_high", "ci_high"),
+    ("los", "los"),
+    ("ms_per_decision", "ms_per_decision"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +157,38 @@ def _parse_metric_line(raw_line: str) -> dict[str, object] | None:
     return item if isinstance(item, dict) else None
 
 
+def _append_cross_set_eval_row(item: dict[str, object], eval_rows: list[dict[str, object]]) -> None:
+    raw_set = str(item.get("set_code") or "").strip().lower()
+    slug = _SET_SLUG_RE.sub("_", raw_set).strip("_")
+    prefix = f"cross_set_{slug}" if slug else "cross_set"
+    fields: dict[str, object] = {}
+    for src_key, dst_suffix in _CROSS_SET_METRIC_FIELDS:
+        if (val := _safe_float(item.get(src_key))) is not None:
+            fields[f"{prefix}_{dst_suffix}"] = val
+    if not fields:
+        return
+    update = _safe_int(item.get("update"), default=-1)
+    if eval_rows and update >= 0 and _safe_int(eval_rows[-1].get("update"), default=-1) == update:
+        eval_rows[-1] = {**eval_rows[-1], **fields}
+        return
+    eval_rows.append({"kind": "cross_set_eval", "update": item.get("update", 0), **fields})
+
+
+def _append_metric_row(
+    item: dict[str, object],
+    *,
+    train_rows: list[dict[str, object]],
+    eval_rows: list[dict[str, object]],
+) -> None:
+    kind = item.get("kind")
+    if kind == "eval":
+        eval_rows.append(item)
+    elif kind == "cross_set_eval":
+        _append_cross_set_eval_row(item, eval_rows)
+    elif kind == "train" or "update" in item:
+        train_rows.append(item)
+
+
 def _read_metrics(metrics_path: Path) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     train_rows: list[dict[str, object]] = []
     eval_rows: list[dict[str, object]] = []
@@ -159,12 +199,8 @@ def _read_metrics(metrics_path: Path) -> tuple[list[dict[str, object]], list[dic
     with handle:
         for raw_line in handle:
             item = _parse_metric_line(raw_line)
-            if item is None:
-                continue
-            if item.get("kind") == "eval":
-                eval_rows.append(item)
-            elif item.get("kind") == "train" or "update" in item:
-                train_rows.append(item)
+            if item is not None:
+                _append_metric_row(item, train_rows=train_rows, eval_rows=eval_rows)
     return train_rows, eval_rows
 
 

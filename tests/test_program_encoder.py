@@ -25,6 +25,7 @@ from jace.data import (
     UNKNOWN_TOKEN,
     program_tokens_for_names,
 )
+from jace.data.catalog import engine_cards, program_vocabulary
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -148,3 +149,43 @@ def test_program_tokens_for_names_and_empty_row_fail_fast() -> None:
 
     with pytest.raises(ValueError, match="no non-padding program tokens"):
         pack_programs(torch.zeros((2, 3), dtype=torch.int64), padding_idx=PADDING_TOKEN)
+
+
+def test_rebind_cards_preserves_weights_and_enables_zero_shot_cross_set_belief() -> None:
+    vocab = program_vocabulary()
+    vocab_size = FIRST_PROGRAM_TOKEN + len(vocab)
+    all_cards = engine_cards()
+    tla_names = tuple(card.name for card in all_cards if card.set_code == "TLA")[:12]
+    fdn_names = tuple(card.name for card in all_cards if card.set_code == "FDN")[:16]
+    assert set(tla_names).isdisjoint(set(fdn_names))
+
+    programs = {card.name: card.program for card in all_cards}
+    tla_tokens = program_tokens_for_names(tla_names, programs=programs, vocabulary=vocab)
+    torch.manual_seed(42)
+    encoder = PackedProgramEncoder(tla_tokens, vocabulary_size=vocab_size, width=16)
+    weights_before = {k: v.detach().clone() for k, v in encoder.state_dict().items()}
+    belief_net = BeliefNet(signal_dim=GAMEPLAY_SIGNAL_DIM, hidden_dim=16, embedding=encoder, use_history=False)
+
+    # Rebind to unseen FDN cards using managym.catalog_tokens() automatically.
+    encoder.rebind_cards(fdn_names)
+    assert encoder.cards == len(fdn_names)
+    for key, expected in weights_before.items():
+        assert torch.equal(encoder.state_dict()[key], expected), f"weight drifted at {key}"
+
+    # Outputs must match a fresh encoder initialized directly on FDN with the same trained weights.
+    fdn_tokens = program_tokens_for_names(fdn_names, programs=programs, vocabulary=vocab)
+    reference = PackedProgramEncoder(fdn_tokens, vocabulary_size=vocab_size, width=16)
+    reference.load_state_dict(weights_before)
+    with torch.no_grad():
+        assert torch.allclose(encoder.encode_catalog(), reference.encode_catalog(), atol=1e-6)
+
+        num_fdn = len(fdn_names)
+        deck_prior = torch.full((2, num_fdn), 1.5)
+        revealed = torch.zeros((2, num_fdn))
+        signals = torch.zeros((2, GAMEPLAY_SIGNAL_DIM))
+        hand_sz = torch.tensor([5, 4], dtype=torch.int64)
+        lib_sz = torch.tensor([20, 18], dtype=torch.int64)
+        pred_deck, pred_hand = belief_net(deck_prior, revealed, signals, hand_sz, lib_sz)
+    assert pred_deck.shape == (2, num_fdn)
+    assert pred_hand.shape == (2, num_fdn)
+    assert torch.allclose(pred_hand.sum(dim=-1), hand_sz.float(), atol=1e-3)

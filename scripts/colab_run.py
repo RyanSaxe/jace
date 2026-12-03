@@ -9,10 +9,11 @@ Provisions (or reuses via `--reuse-session`) a Colab runtime through
 `uvx --from google-colab-cli colab`, uploads cached 17Lands decks and optional resume
 artifacts via `scripts/_colab_remote.py` (streaming large files over gzipped SSH stdin),
 bootstraps the repository over short-lived SSH, and launches `jace.train.full_data`
-detached via `colab exec` so SSH channels never hang. A tunnel-free `colab exec` poll
-loop keeps the Colab kernel active, syncs `metrics.jsonl`, `config.json`, and
-`checkpoints/resume-state.pt` on each sync cadence, and stops the VM in cleanup unless
-`--keep-vm` is set.
+detached via `colab exec` so SSH channels never hang. A tunnel-free 120s `colab exec`
+poll loop keeps the Colab kernel active, detects zombie processes via `/proc/{pid}/status`,
+ignores transient failed/empty polls in the stall watchdog, syncs run artifacts via
+incremental downloads or fast gzipped SSH tar (`--tar-sync`), and stops the VM in
+cleanup unless `--keep-vm` is set.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from _colab_remote import (
     DEFAULT_EVAL_STALL_TIMEOUT_S,
     DEFAULT_EXPERIMENT,
     DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES,
+    DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES,
     DEFAULT_MAX_STALL_RESTARTS,
     DEFAULT_POLL_INTERVAL_S,
     DEFAULT_REPO_URL,
@@ -52,12 +54,14 @@ from _colab_remote import (
     format_dry_run_plan,
     is_checkpoint_artifact,
     is_checkpoint_artifact_name,
+    is_proc_status_alive,
     provision_command,
     remote_launch_code,
     remote_poll_code,
     remote_run_dir,
     sync_metrics_only,
     sync_once,
+    sync_tar_ssh,
     upload_file,
     upload_resume_files,
 )
@@ -68,6 +72,7 @@ if TYPE_CHECKING:
 __all__ = (
     "DEFAULT_EXPERIMENT",
     "DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES",
+    "DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES",
     "DEFAULT_MAX_STALL_RESTARTS",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_REPO_URL",
@@ -82,10 +87,13 @@ __all__ = (
     "GpuKind",
     "build_remote_script",
     "format_dry_run_plan",
+    "is_proc_status_alive",
     "main",
     "provision_command",
     "remote_launch_code",
+    "remote_poll_code",
     "run_colab_training",
+    "sync_tar_ssh",
 )
 
 _GPU_MAP: dict[str, GpuKind] = {"T4": "T4", "L4": "L4", "G4": "G4", "A100": "A100", "H100": "H100"}
@@ -106,12 +114,13 @@ def _run_subprocess(
     check: bool = True,
     input_text: str | None = None,
     input_bytes: bytes | None = None,
+    capture_bytes: bool = False,
     timeout: float | None = None,
 ) -> CommandResult:
     if input_text is not None and input_bytes is not None:
         msg = "cannot pass both input_text and input_bytes"
         raise ValueError(msg)
-    if input_bytes is not None:
+    if input_bytes is not None or capture_bytes:
         completed_bytes = subprocess.run(
             tuple(args),
             check=check,
@@ -119,8 +128,9 @@ def _run_subprocess(
             capture_output=True,
             timeout=timeout,
         )
-        stdout = completed_bytes.stdout.decode("utf-8", errors="replace") if completed_bytes.stdout else ""
-        return CommandResult(returncode=completed_bytes.returncode, stdout=stdout)
+        raw_out = completed_bytes.stdout or b""
+        stdout = "" if capture_bytes else raw_out.decode("utf-8", errors="replace")
+        return CommandResult(returncode=completed_bytes.returncode, stdout=stdout, stdout_bytes=raw_out)
     capture = input_text is not None
     completed = subprocess.run(
         tuple(args),
@@ -172,10 +182,14 @@ def _poll_once(
     runner: CommandRunner,
 ) -> str:
     try:
-        stdout = runner(exec_cmd, check=False, input_text=poll_code, timeout=_EXEC_TIMEOUT_S).stdout
+        result = runner(exec_cmd, check=False, input_text=poll_code, timeout=_EXEC_TIMEOUT_S)
     except (subprocess.TimeoutExpired, OSError) as exc:
         _LOGGER.warning("poll keepalive failed on tick %d: %s", ticks, exc)
         return ""
+    if result.returncode != 0:
+        _LOGGER.warning("poll keepalive exited %d on tick %d", result.returncode, ticks)
+        return ""
+    stdout = result.stdout
     if stdout:
         sys.stdout.write(stdout if stdout.endswith("\n") else f"{stdout}\n")
         sys.stdout.flush()
@@ -265,6 +279,22 @@ class _StallTracker:
     last_progress: float
     eval_every: int
     restarts: int = 0
+    consecutive_poll_failures: int = 0
+
+    def _record_poll_failure(self, cfg: ColabRunConfig) -> int | None:
+        self.consecutive_poll_failures += 1
+        _LOGGER.warning(
+            "ignoring failed/empty poll (%d/%d); not treating as training stall",
+            self.consecutive_poll_failures,
+            cfg.max_consecutive_poll_failures,
+        )
+        if (
+            cfg.max_consecutive_poll_failures > 0
+            and self.consecutive_poll_failures >= cfg.max_consecutive_poll_failures
+        ):
+            _LOGGER.error("poll keepalive failed %d consecutive times; exiting", self.consecutive_poll_failures)
+            return 1
+        return None
 
     def observe(
         self,
@@ -275,6 +305,9 @@ class _StallTracker:
         runner: CommandRunner,
         clock: Callable[[], float],
     ) -> int | None:
+        if not stdout.strip() or ("ALIVE=" not in stdout and "LINES=" not in stdout):
+            return self._record_poll_failure(cfg)
+        self.consecutive_poll_failures = 0
         lines = _parse_remote_lines(stdout)
         if lines is not None and (self.last_lines is None or lines > self.last_lines):
             self.last_lines = lines
@@ -387,7 +420,7 @@ def run_colab_training(
                 discovered_snapshots=discovered_snapshots,
             )
         finally:
-            sync_once(cfg, remote_run_dir=run_dir, runner=active_runner, snapshot_names=discovered_snapshots)
+            sync_once(cfg, remote_run_dir=run_dir, runner=active_runner, snapshot_names=discovered_snapshots, full=True)
     finally:
         if cfg.keep_vm:
             _LOGGER.info(
@@ -474,6 +507,18 @@ def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
         help="max automatic in-place stall restarts before stopping the VM",
     )
     parser.add_argument(
+        "--max-poll-failures",
+        type=int,
+        default=DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES,
+        help="max consecutive failed/empty colab exec polls before exiting (0 retries forever)",
+    )
+    parser.add_argument(
+        "--tar-sync",
+        action="store_true",
+        default=False,
+        help="stream run artifacts via fast gzipped SSH tar sync (falls back to colab download on SSH error)",
+    )
+    parser.add_argument(
         "--reuse-session",
         metavar="SESSION",
         default=None,
@@ -511,10 +556,12 @@ def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
         stall_timeout_s=ns.stall_timeout_s,
         eval_stall_timeout_s=ns.eval_stall_timeout_s,
         max_stall_restarts=ns.max_stall_restarts,
+        max_consecutive_poll_failures=ns.max_poll_failures,
         reuse_session=reuse_session,
         keep_vm=ns.keep_vm,
         dry_run=ns.dry_run,
         preflight_first=ns.preflight_first,
+        tar_sync=ns.tar_sync,
         extra_args=forwarded,
     )
 

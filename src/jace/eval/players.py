@@ -250,17 +250,24 @@ def _resolve_run_checkpoint(raw: str, *, runs_dir: Path) -> Path:
     raise FileNotFoundError(msg)
 
 
+def _checkpoint_or_bundle(path: Path) -> Path | None:
+    if path.is_file():
+        return path
+    if path.is_dir() and (path / "policy.safetensors").is_file():
+        return path / "policy.safetensors"
+    return None
+
+
 def _resolve_single_path(raw: str, *, runs_dir: Path | None) -> Path:
     if "::" in raw:
         if runs_dir is None:
             msg = f"run checkpoint ref {raw!r} requires runs_dir"
             raise ValueError(msg)
         return _resolve_run_checkpoint(raw, runs_dir=runs_dir)
-    candidate = Path(raw)
-    if candidate.is_file():
-        return candidate
-    if runs_dir is not None and (runs_dir / raw).is_file():
-        return runs_dir / raw
+    if (resolved := _checkpoint_or_bundle(Path(raw))) is not None:
+        return resolved
+    if runs_dir is not None and (resolved := _checkpoint_or_bundle(runs_dir / raw)) is not None:
+        return resolved
     msg = f"unknown player or missing checkpoint path: {raw}"
     raise FileNotFoundError(msg)
 

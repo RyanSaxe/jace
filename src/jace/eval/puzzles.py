@@ -331,18 +331,23 @@ def _process_hero_step(
     return checked, admitted, next_prev
 
 
+def _reset_replay_env(replay: _RecordedReplay) -> tuple[managym.Env, managym.Observation]:
+    env = managym.Env(seed=replay.seed, skip_trivial=replay.skip_trivial, decision_memory=replay.decision_memory)
+    setup: managym.GameSetup | list[managym.PlayerConfig] = (
+        managym.GameSetup(list(replay.players), decklists=replay.decklists)
+        if replay.decklists in ("open", "closed")
+        else list(replay.players)
+    )
+    obs, _ = env.reset(setup)
+    return env, obs
+
+
 def _mine_and_store_game(
     replay: _RecordedReplay, *, ctx: _MineContext, checked_start: int, remaining_budget: int
 ) -> tuple[int, int]:
     try:
-        env = managym.Env(seed=replay.seed, skip_trivial=replay.skip_trivial, decision_memory=replay.decision_memory)
-        obs: managym.Observation | None
-        setup: managym.GameSetup | list[managym.PlayerConfig] = (
-            managym.GameSetup(list(replay.players), decklists=replay.decklists)
-            if replay.decklists in ("open", "closed")
-            else list(replay.players)
-        )
-        obs, _ = env.reset(setup)
+        env, initial_obs = _reset_replay_env(replay)
+        obs: managym.Observation | None = initial_obs
     except engine_step_errors():
         return 0, 0
     checked, admitted, prev_hero = 0, 0, None
@@ -402,6 +407,15 @@ def _run_mine_cli(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _replay_puzzle_observation(replay: _RecordedReplay, *, step: int) -> managym.Observation:
+    env, obs = _reset_replay_env(replay)
+    for action in replay.actions[:step]:
+        obs, _, done, truncated, _ = env.step(action)
+        if done or truncated:
+            break
+    return obs
+
+
 def _run_score_cli(ns: argparse.Namespace) -> int:
     puzzles = load_puzzles(ns.runs_dir, ns.format_id)
     agent, obs_space = load_policy(ns.checkpoint, bucketed_shapes=True)
@@ -414,14 +428,7 @@ def _run_score_cli(ns: argparse.Namespace) -> int:
                 jsonl = _resolve_eval_jsonl(ns.runs_dir, run_id=puzzle.run_id, iteration=puzzle.iteration)
                 cache[key] = _load_recorded_replays(jsonl, run_id=puzzle.run_id, iteration=puzzle.iteration)
             replay = cache[key][puzzle.game_idx]
-            env = managym.Env(
-                seed=replay.seed, skip_trivial=replay.skip_trivial, decision_memory=replay.decision_memory
-            )
-            obs, _ = env.reset(list(replay.players))
-            for action in replay.actions[: puzzle.step]:
-                obs, _, done, truncated, _ = env.step(action)
-                if done or truncated:
-                    break
+            obs = _replay_puzzle_observation(replay, step=puzzle.step)
             probs, raw_val = evaluate_observation(scope, obs, obs_spec=obs_space)
             return probs, _hero_win_prob(obs, raw_val=float(raw_val), hero_seat=puzzle.hero_seat)
 
