@@ -9,6 +9,7 @@ reuses `CardSetEncoder` over frozen `CardVectors` with zero per-card ID weights
 to smooth unseen/day-0 card copy expectations.
 """
 
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, override
@@ -35,9 +36,13 @@ _PRIOR_FORMAT_VERSION = 1
 _FALLBACK_UNCOVERED_FLOOR = 0.05
 _LIFT_FLOOR = 1e-5
 _DEFAULT_MIN_ESS = 25.0
+_POOL_STATS_CACHE_MAX = 2
 _REQUIRED_PRIOR_KEYS = frozenset(
     {"version", "format_id", "card_names", "mean_copies", "cond_copies", "booster_fallback", "deck_pool", "copy_limits"}
 )
+
+type _PoolStatsKey = tuple[int, tuple[int, ...], torch.device, torch.device]
+type _PoolStatsEntry = tuple[weakref.ref[Tensor], Tensor, Tensor]
 
 
 class PriorBackend(Protocol):
@@ -84,6 +89,23 @@ class BayesianDeckPoolPrior:
             raise ValueError(msg)
         self.temperature = temperature
         self.min_ess = min_ess
+        self._pool_stats_cache: dict[_PoolStatsKey, _PoolStatsEntry] = {}
+
+    def _pool_stats(self, pool: Tensor, *, target_device: torch.device) -> tuple[Tensor, Tensor]:
+        key: _PoolStatsKey = (id(pool), tuple(pool.shape), pool.device, target_device)
+        cached = self._pool_stats_cache.get(key)
+        if cached is not None and cached[0]() is pool:
+            self._pool_stats_cache.pop(key)
+            self._pool_stats_cache[key] = cached
+            return cached[1], cached[2]
+        pool_totals = pool.sum(dim=-1, dtype=torch.float32).to(device=target_device)
+        pool_mean = (pool.sum(dim=0, dtype=torch.float32) / float(pool.shape[0])).to(device=target_device)
+        if key in self._pool_stats_cache:
+            self._pool_stats_cache.pop(key)
+        elif len(self._pool_stats_cache) >= _POOL_STATS_CACHE_MAX:
+            self._pool_stats_cache.pop(next(iter(self._pool_stats_cache)))
+        self._pool_stats_cache[key] = (weakref.ref(pool), pool_totals, pool_mean)
+        return pool_totals, pool_mean
 
     def posterior_deck(self, revealed_counts: Tensor, prior: FormatPrior) -> Tensor:
         revealed_2d, was_1d = _as_batched_revealed(revealed_counts, len(prior.card_names))
@@ -94,10 +116,13 @@ class BayesianDeckPoolPrior:
             result = _apply_copy_limits(fallback, revealed=revealed_2d, copy_limits=prior.copy_limits)
             return result.squeeze(0) if was_1d else result
 
+        pool_totals, pool_mean = self._pool_stats(prior.deck_pool, target_device=device)
         unseen_pool, ess, has_cover = _hypergeometric_pool_posterior(
             revealed_2d,
             pool=prior.deck_pool,
             temperature=self.temperature,
+            pool_totals=pool_totals,
+            pool_mean=pool_mean,
         )
         booster = prior.booster_fallback.to(device=device, dtype=torch.float32).unsqueeze(0)
         uncovered_fallback = (1.0 - _FALLBACK_UNCOVERED_FLOOR) * fallback + _FALLBACK_UNCOVERED_FLOOR * booster
@@ -270,11 +295,33 @@ def _log_binom(n: Tensor, k: Tensor) -> Tensor:
     return torch.lgamma(n + 1.0) - torch.lgamma(k + 1.0) - torch.lgamma(diff + 1.0)
 
 
+def _resolve_pool_stats(
+    pool: Tensor,
+    *,
+    device: torch.device,
+    pool_totals: Tensor | None,
+    pool_mean: Tensor | None,
+) -> tuple[Tensor, Tensor]:
+    totals = (
+        pool.sum(dim=-1, dtype=torch.float32).to(device=device)
+        if pool_totals is None
+        else pool_totals.to(device=device, dtype=torch.float32)
+    )
+    mean = (
+        (pool.sum(dim=0, dtype=torch.float32) / float(pool.shape[0])).to(device=device)
+        if pool_mean is None
+        else pool_mean.to(device=device, dtype=torch.float32)
+    )
+    return totals, mean
+
+
 def _hypergeometric_pool_posterior(
     revealed: Tensor,
     *,
     pool: Tensor,
     temperature: float,
+    pool_totals: Tensor | None = None,
+    pool_mean: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     # Only the k << C nonzero revealed columns affect deck coverage and log-binomial weights,
     # avoiding a dense (B, N_decks, C) allocation that would blow up RAM on 90k-deck pools.
@@ -284,8 +331,9 @@ def _hypergeometric_pool_posterior(
         empty_f = torch.empty((0,), dtype=torch.float32, device=device)
         return torch.empty_like(revealed), empty_f, torch.empty((0,), dtype=torch.bool, device=device)
 
-    pool_totals = pool.sum(dim=-1, dtype=torch.float32).to(device=device)
-    pool_mean = (pool.sum(dim=0, dtype=torch.float32) / float(pool.shape[0])).to(device=device)
+    resolved_totals, resolved_mean = _resolve_pool_stats(
+        pool, device=device, pool_totals=pool_totals, pool_mean=pool_mean
+    )
     zero_row = torch.zeros((num_cards,), dtype=torch.float32, device=device)
 
     expected_rows: list[Tensor] = []
@@ -297,7 +345,7 @@ def _hypergeometric_pool_posterior(
         if nz.numel() == 0:
             has_cover[i] = True
             ess[i] = float(pool.shape[0])
-            expected_rows.append(pool_mean)
+            expected_rows.append(resolved_mean)
             continue
 
         sub_rev = rev[nz]
@@ -309,7 +357,7 @@ def _hypergeometric_pool_posterior(
 
         has_cover[i] = True
         card_log_ways = _log_binom(sub_pool[cov_idx], sub_rev.unsqueeze(0)).sum(dim=-1)
-        total_log_ways = _log_binom(pool_totals[cov_idx], sub_rev.sum())
+        total_log_ways = _log_binom(resolved_totals[cov_idx], sub_rev.sum())
         weights = torch.softmax((card_log_ways - total_log_ways) / temperature, dim=-1)
         ess[i] = 1.0 / (weights * weights).sum().clamp_min(1e-12)
         cov_full = pool[cov_idx.to(device=pool.device)].to(device=device, dtype=torch.float32)

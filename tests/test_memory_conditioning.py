@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -13,12 +14,16 @@ import torch
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
     HISTORY_EVENT_DIM,
+    BayesianDeckPoolPrior,
     BeliefNet,
+    FormatPrior,
     PublicStepInput,
     compute_expected_hand_vec,
     fit_format_prior,
 )
+from jace.belief.prior import _hypergeometric_pool_posterior
 from jace.cards import PackedProgramEncoder
+from jace.collect._belief_extract import extract_single_obs_inputs
 from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks
 from jace.collect.memory import (
@@ -470,3 +475,177 @@ def test_full_data_two_update_cpu_smoke_with_gru_memory(tmp_path: Path, memory_m
     assert len(probs) == len(obs.action_space.actions)
     assert -1.0 <= value <= 1.0
     assert wdl is not None
+
+
+class _CountingPriorBackend:
+    def __init__(self) -> None:
+        self._inner = BayesianDeckPoolPrior()
+        self.call_batch_sizes: list[int] = []
+
+    def posterior_deck(self, revealed_counts: torch.Tensor, prior: FormatPrior) -> torch.Tensor:
+        self.call_batch_sizes.append(1 if revealed_counts.ndim == 1 else int(revealed_counts.shape[0]))
+        return self._inner.posterior_deck(revealed_counts, prior)
+
+
+def _build_elemental_prior() -> tuple[tuple[str, ...], FormatPrior]:
+    named = elemental_decks()[:4]
+    card_names = tuple(sorted({card for _, deck in named for card in deck.main}))
+    idx = {name: i for i, name in enumerate(card_names)}
+    rows = []
+    for _, deck in named:
+        vec = torch.zeros(len(card_names), dtype=torch.float32)
+        for card, count in deck.main.items():
+            vec[idx[card]] = float(count)
+        rows.append(vec)
+    limits = torch.full((len(card_names),), 4.0, dtype=torch.float32)
+    for basic in ("Plains", "Island", "Swamp", "Mountain", "Forest"):
+        if basic in idx:
+            limits[idx[basic]] = 40.0
+    return card_names, fit_format_prior("ELEM", card_names, torch.stack(rows, dim=0), copy_limits=limits)
+
+
+def _collect_seat0_observations(steps: int = 12, *, seed: int = 17) -> list[managym.Observation]:
+    decks = [deck for _, deck in elemental_decks()[:2]]
+    env = managym.Env(seed=seed, skip_trivial=True)
+    obs, _ = env.reset(managym.GameSetup([decks[0].player(), decks[1].player()], decklists="closed"))
+    out: list[managym.Observation] = []
+    for _ in range(steps):
+        if int(obs.agent.player_index) == 0:
+            out.append(obs)
+        obs, _, term, trunc, _ = env.step(0)
+        if term or trunc:
+            break
+    return out
+
+
+def _step_uncached_single_reference(
+    bnet: BeliefNet,
+    obs: managym.Observation,
+    *,
+    name_to_idx: dict[str, int],
+    prior: FormatPrior,
+    state: tuple[torch.Tensor | None, torch.Tensor | None, float],
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor, float]]:
+    hidden, prev_rev, prev_spells = state
+    inp = extract_single_obs_inputs(obs, name_to_idx=name_to_idx, num_cards=len(prior.card_names))
+    rev, sig = inp.revealed[0], inp.signals[0]
+    delta_rev = rev if prev_rev is None else (rev - prev_rev).clamp_min(0.0)
+    newly = float(delta_rev.sum().item())
+    cur_spells = float(sig[12].item())
+    extra = torch.tensor(
+        [
+            math.log1p(max(0, int(inp.hand_sizes[0].item()))),
+            math.log1p(max(0, int(inp.lib_sizes[0].item()))),
+            math.log1p(max(0.0, newly)),
+            max(0.0, cur_spells - prev_spells),
+        ],
+        dtype=torch.float32,
+    )
+    step_in = PublicStepInput(
+        event=torch.cat((sig[:GAMEPLAY_SIGNAL_DIM], extra), dim=0).unsqueeze(0),
+        card_id=torch.tensor([int(delta_rev.argmax().item()) if newly > 0.0 else -1], dtype=torch.int64),
+        zone_card_ids=inp.zone_card_ids,
+        zone_ids=inp.zone_ids,
+        zone_counts=inp.zone_counts,
+    )
+    with torch.no_grad():
+        out = bnet.step_belief(
+            step_in,
+            deck_prior=BayesianDeckPoolPrior().posterior_deck(inp.revealed, prior),
+            revealed_counts=inp.revealed,
+            gameplay_signals=inp.signals,
+            opp_hand_size=inp.hand_sizes,
+            opp_library_size=inp.lib_sizes,
+            hidden=hidden,
+            copy_limits=prior.copy_limits,
+        )
+    assert out.expected_hand_vec is not None
+    return out.belief_hidden, out.expected_hand_vec, (out.hidden, rev.clone(), cur_spells)
+
+
+def test_live_belief_memory_prior_cache_exact_parity_and_skips_unchanged() -> None:
+    torch.manual_seed(53)
+    card_names, prior = _build_elemental_prior()
+    name_to_idx = {name: i for i, name in enumerate(card_names)}
+    seat0_obs = _collect_seat0_observations()
+    rev_sums = [
+        int(extract_single_obs_inputs(o, name_to_idx=name_to_idx, num_cards=len(card_names)).revealed.sum().item())
+        for o in seat0_obs
+    ]
+    obs_zero, obs_high = seat0_obs[rev_sums.index(0)], seat0_obs[rev_sums.index(max(rev_sums))]
+    assert max(rev_sums) > 0
+    # Covers unchanged plies, newly revealed cards, a decrease edge case, and an episode reset.
+    sequence = [*((o, False) for o in seat0_obs), (obs_high, False), (obs_zero, False), (obs_zero, True)]
+
+    enc = _make_program_encoder(len(card_names), width=12, seed=13)
+    bnet = BeliefNet(
+        signal_dim=GAMEPLAY_SIGNAL_DIM, hidden_dim=16, embedding=enc, use_history=True, history_mode="gru"
+    ).eval()
+    counter = _CountingPriorBackend()
+    memory = LiveBeliefMemory(
+        bnet, memory_mode="both", card_names=card_names, prior=prior, prior_backend=counter, device="cpu"
+    )
+    ref_state: tuple[torch.Tensor | None, torch.Tensor | None, float] = (None, None, 0.0)
+    skipped, recomputed = 0, 0
+    for ply_obs, do_reset in sequence:
+        if do_reset:
+            memory.reset(0)
+            ref_state = (None, None, 0.0)
+        cur_rev = extract_single_obs_inputs(ply_obs, name_to_idx=name_to_idx, num_cards=len(card_names)).revealed[0]
+        expect_call = ref_state[1] is None or not torch.equal(cur_rev, ref_state[1])
+        before = len(counter.call_batch_sizes)
+        got_h, got_eh = memory.step_observation(ply_obs, slot_key=(0, 0), device=torch.device("cpu"))
+        ref_h, ref_eh, ref_state = _step_uncached_single_reference(
+            bnet, ply_obs, name_to_idx=name_to_idx, prior=prior, state=ref_state
+        )
+        assert got_h is not None
+        assert got_eh is not None
+        assert torch.allclose(got_h, ref_h, atol=1e-6)
+        assert torch.allclose(got_eh, ref_eh, atol=1e-6)
+        assert len(counter.call_batch_sizes) == before + int(expect_call)
+        recomputed += int(expect_call)
+        skipped += int(not expect_call)
+    assert skipped >= 2
+    assert recomputed >= 4
+
+    # Batched step_batch skips unchanged slots and recomputes only reset slots.
+    batch_counter = _CountingPriorBackend()
+    batch_mem = LiveBeliefMemory(
+        bnet, memory_mode="expected_hand", card_names=card_names, prior=prior, prior_backend=batch_counter, device="cpu"
+    )
+    batch = encode_observations([obs_zero, obs_high], ObservationSpec())
+    _, eh1 = batch_mem.step_batch(batch, slot_keys=[(0, 0), (1, 0)], device=torch.device("cpu"))
+    _, eh2 = batch_mem.step_batch(batch, slot_keys=[(0, 0), (1, 0)], device=torch.device("cpu"))
+    batch_mem.reset(0)
+    _, eh3 = batch_mem.step_batch(batch, slot_keys=[(0, 0), (1, 0)], device=torch.device("cpu"))
+    assert batch_counter.call_batch_sizes == [2, 1]
+    assert eh1 is not None
+    assert eh2 is not None
+    assert eh3 is not None
+    assert torch.allclose(eh3[0], eh1[0], atol=1e-6)
+
+
+def test_bayesian_deck_pool_prior_caches_pool_stats_without_staleness() -> None:
+    names = ("Plains", "Mountain", "Forest", "Swamp")
+    priors = [
+        fit_format_prior("P0", names, torch.tensor([[10, 0, 2, 0], [8, 0, 4, 0]], dtype=torch.float32)),
+        fit_format_prior("P1", names, torch.tensor([[0, 10, 0, 2], [0, 7, 0, 5]], dtype=torch.float32)),
+        fit_format_prior("P2", names, torch.tensor([[3, 3, 3, 3], [6, 0, 6, 0]], dtype=torch.float32)),
+    ]
+    revealed = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    shared = BayesianDeckPoolPrior()
+    for prior in (*priors, *priors):
+        got = shared.posterior_deck(revealed, prior)
+        ref = BayesianDeckPoolPrior().posterior_deck(revealed, prior)
+        assert torch.equal(got, ref)
+    pool = priors[0].deck_pool
+    assert pool is not None
+    direct = _hypergeometric_pool_posterior(revealed, pool=pool, temperature=1.0)
+    cached = _hypergeometric_pool_posterior(
+        revealed,
+        pool=pool,
+        temperature=1.0,
+        pool_totals=pool.sum(dim=-1, dtype=torch.float32),
+        pool_mean=pool.sum(dim=0, dtype=torch.float32) / float(pool.shape[0]),
+    )
+    assert all(torch.equal(a, b) for a, b in zip(direct, cached, strict=True))
