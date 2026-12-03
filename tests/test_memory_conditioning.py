@@ -14,6 +14,10 @@ import torch
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
     HISTORY_EVENT_DIM,
+    PUBLIC_ZONE_GRAVEYARD,
+    PUBLIC_ZONE_HERO_PERMANENTS,
+    PUBLIC_ZONE_OPP_PERMANENTS,
+    PUBLIC_ZONE_STACK,
     BayesianDeckPoolPrior,
     BeliefNet,
     FormatPrior,
@@ -23,7 +27,7 @@ from jace.belief import (
 )
 from jace.belief.prior import _hypergeometric_pool_posterior
 from jace.cards import PackedProgramEncoder
-from jace.collect._belief_extract import extract_single_obs_inputs
+from jace.collect._belief_extract import build_def_lookup_tables, extract_single_obs_inputs
 from jace.collect.agent import build_agent
 from jace.collect.decks import elemental_decks
 from jace.collect.memory import (
@@ -608,21 +612,79 @@ def test_live_belief_memory_prior_cache_exact_parity_and_skips_unchanged() -> No
     assert skipped >= 2
     assert recomputed >= 4
 
-    # Batched step_batch skips unchanged slots and recomputes only reset slots.
+    # Batched step_batch skips unchanged slots and recomputes only changed or reset slots.
     batch_counter = _CountingPriorBackend()
     batch_mem = LiveBeliefMemory(
         bnet, memory_mode="expected_hand", card_names=card_names, prior=prior, prior_backend=batch_counter, device="cpu"
     )
     batch = encode_observations([obs_zero, obs_high], ObservationSpec())
+    batch_changed0 = encode_observations([obs_high, obs_high], ObservationSpec())
     _, eh1 = batch_mem.step_batch(batch, slot_keys=[(0, 0), (1, 0)], device=torch.device("cpu"))
     _, eh2 = batch_mem.step_batch(batch, slot_keys=[(0, 0), (1, 0)], device=torch.device("cpu"))
+    _, eh_changed = batch_mem.step_batch(batch_changed0, slot_keys=[(0, 0), (1, 0)], device=torch.device("cpu"))
     batch_mem.reset(0)
     _, eh3 = batch_mem.step_batch(batch, slot_keys=[(0, 0), (1, 0)], device=torch.device("cpu"))
-    assert batch_counter.call_batch_sizes == [2, 1]
+    assert batch_counter.call_batch_sizes == [2, 1, 1]
     assert eh1 is not None
     assert eh2 is not None
+    assert eh_changed is not None
     assert eh3 is not None
     assert torch.allclose(eh3[0], eh1[0], atol=1e-6)
+
+
+def test_csr_belief_extractor_matches_observation_across_multiturn_zones() -> None:
+    decks = [deck for _, deck in elemental_decks()[:2]]
+    card_names = tuple(sorted({name for d in decks for name in d.main}))
+    name_to_idx = {name: i for i, name in enumerate(card_names)}
+    def_to_idx, basic_color = build_def_lookup_tables(card_names)
+    assert int(def_to_idx[0]) == -1
+    assert int(basic_color[0]) == -1
+
+    env = managym.Env(seed=17, skip_trivial=False)
+    obs, _ = env.reset(managym.GameSetup([decks[0].player(), decks[1].player()], decklists="closed"))
+    obs_list: list[managym.Observation] = []
+    for _ in range(120):
+        obs_list.append(obs)
+        obs, _, term, trunc, _ = env.step(0)
+        if term or trunc:
+            break
+
+    batch = encode_observations(obs_list, ObservationSpec())
+    csr = extract_batch_public_belief_inputs(
+        batch, card_names=card_names, def_to_idx=def_to_idx, basic_color=basic_color
+    )
+    zones_seen: set[int] = set()
+    saw_revealed = False
+    saw_basic_color_signal = False
+    for row_idx, step_obs in enumerate(obs_list):
+        ref = extract_single_obs_inputs(step_obs, name_to_idx=name_to_idx, num_cards=len(card_names))
+        assert torch.equal(csr.revealed[row_idx], ref.revealed[0])
+        assert torch.allclose(csr.signals[row_idx], ref.signals[0], atol=1e-5)
+        assert int(csr.hand_sizes[row_idx].item()) == int(ref.hand_sizes[0].item())
+        assert int(csr.lib_sizes[row_idx].item()) == int(ref.lib_sizes[0].item())
+        csr_tallies = {
+            (int(csr.zone_ids[row_idx, i]), int(csr.zone_card_ids[row_idx, i])): int(csr.zone_counts[row_idx, i])
+            for i in range(csr.zone_card_ids.shape[1])
+            if int(csr.zone_card_ids[row_idx, i]) >= 0
+        }
+        ref_tallies = {
+            (int(ref.zone_ids[0, i]), int(ref.zone_card_ids[0, i])): int(ref.zone_counts[0, i])
+            for i in range(ref.zone_card_ids.shape[1])
+            if int(ref.zone_card_ids[0, i]) >= 0
+        }
+        assert csr_tallies == ref_tallies
+        zones_seen.update(zone_id for zone_id, _ in csr_tallies)
+        saw_revealed = saw_revealed or float(csr.revealed[row_idx].sum().item()) > 0.0
+        saw_basic_color_signal = saw_basic_color_signal or float(csr.signals[row_idx, :5].sum().item()) > 0.0
+
+    assert saw_revealed
+    assert saw_basic_color_signal
+    assert {
+        PUBLIC_ZONE_OPP_PERMANENTS,
+        PUBLIC_ZONE_HERO_PERMANENTS,
+        PUBLIC_ZONE_STACK,
+        PUBLIC_ZONE_GRAVEYARD,
+    }.issubset(zones_seen)
 
 
 def test_bayesian_deck_pool_prior_caches_pool_stats_without_staleness() -> None:

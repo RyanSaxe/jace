@@ -139,18 +139,22 @@ def _world_def_names() -> tuple[tuple[int, str], ...]:
 
 
 def build_def_lookup_tables(card_names: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    # CSR definition columns (`opponent_permanents`, `agent_permanents`, `stack`,
+    # `semantic_cards`) encode 1-based IDs (`card_def_id + 1`), reserving `0` for null/padding.
     name_to_idx = {name: i for i, name in enumerate(card_names)}
     entries = _world_def_names()
-    max_id = max((def_id for def_id, _ in entries), default=0)
-    def_to_idx = np.full(max_id + 1, -1, dtype=np.int64)
-    basic_color = np.full(max_id + 1, -1, dtype=np.int8)
+    max_id = max((def_id for def_id, _ in entries), default=-1)
+    size = max_id + 2
+    def_to_idx = np.full(size, -1, dtype=np.int64)
+    basic_color = np.full(size, -1, dtype=np.int8)
     for def_id, name in entries:
         if def_id < 0:
             continue
+        csr_id = def_id + 1
         if (idx := name_to_idx.get(name)) is not None:
-            def_to_idx[def_id] = idx
+            def_to_idx[csr_id] = idx
         if (color := _BASIC_SLOTS.get(name)) is not None:
-            basic_color[def_id] = color
+            basic_color[csr_id] = color
     return def_to_idx, basic_color
 
 
@@ -200,7 +204,7 @@ def _open_csr_views(obs_batch: managym.ObservationBatch) -> _CsrViews:
 
 
 def _lookup_def(table: np.ndarray, def_id: int) -> int:
-    return int(table[def_id]) if 0 <= def_id < len(table) else -1
+    return int(table[def_id]) if 0 < def_id < len(table) else -1
 
 
 def _inc_tally(tallies: dict[tuple[int, int], int], *, zone_id: int, card_idx: int) -> None:
