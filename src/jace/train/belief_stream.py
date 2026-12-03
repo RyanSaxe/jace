@@ -16,7 +16,7 @@ import logging
 import math
 import random
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import managym
@@ -26,23 +26,28 @@ from torch import Tensor, nn
 
 from jace.belief import (
     GAMEPLAY_SIGNAL_DIM,
+    GRU_HISTORY_STEPS,
+    MAX_HISTORY_STEPS,
     BayesianDeckPoolPrior,
     BeliefHistoryBuffer,
     BeliefHistorySnapshot,
     BeliefNet,
     DeckScorer,
     FormatPrior,
+    HistoryMode,
     PolicyBeliefAuxHead,
     belief_loss,
+    compute_expected_hand_vec,
     fit_format_prior,
     pack_history_batches,
     save_belief_net,
     save_format_prior,
 )
+from jace.collect.memory import LiveBeliefMemory, export_frozen_belief_state
 from jace.forks.batch import _safe_encode_one, engine_error_types
 from jace.forks.collect import concat_observation_batches
 from jace.forks.search import extract_public_belief_inputs, extract_public_zone_tokens
-from jace.policy import move_to_device
+from jace.policy import MemoryMode, move_to_device
 from jace.storage.gameplay import RunLayout, append_metric
 from jace.train._belief_data import BeliefDataset, collect_belief_dataset, deck_count_vector
 from jace.train.belief import (
@@ -57,6 +62,7 @@ if TYPE_CHECKING:
     import argparse
     from pathlib import Path
 
+    from jace.belief import BeliefHistoryBatch
     from jace.collect.decks import HumanDeckCatalog
     from jace.policy import ObservationSpec, PolicyNet, PreparedBatch
     from jace.rl.loop import AuxLossFn, PrepareAuxFn
@@ -113,9 +119,19 @@ def _restore_stream_checkpoint(
     return True
 
 
+def _parse_encoder_kind(raw: object) -> HistoryMode:
+    if raw == "transformer":
+        return "transformer"
+    if raw == "gru":
+        return "gru"
+    msg = f"unsupported belief encoder {raw!r}; expected 'transformer' or 'gru'"
+    raise ValueError(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class BeliefStreamSpec:
     enabled: bool = False
+    encoder_kind: HistoryMode = "transformer"
     every: int = 1
     steps_per_update: int = 4
     batch_size: int = 256
@@ -128,6 +144,9 @@ class BeliefStreamSpec:
     policy_aux_weight: float = 0.0
     policy_aux_batch_size: int = 64
 
+    def __post_init__(self) -> None:
+        _parse_encoder_kind(self.encoder_kind)
+
     @property
     def active(self) -> bool:
         return self.enabled or self.policy_aux_weight > 0.0
@@ -136,6 +155,7 @@ class BeliefStreamSpec:
     def from_namespace(cls, ns: argparse.Namespace) -> BeliefStreamSpec:
         return cls(
             enabled=bool(ns.belief_stream),
+            encoder_kind=_parse_encoder_kind(getattr(ns, "belief_encoder", "transformer")),
             every=max(1, int(ns.belief_stream_every)),
             steps_per_update=max(1, int(ns.belief_stream_steps)),
             batch_size=max(8, int(ns.belief_stream_batch_size)),
@@ -152,6 +172,7 @@ class BeliefStreamSpec:
 
 def add_belief_stream_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--belief-stream", action="store_true", default=False)
+    parser.add_argument("--belief-encoder", choices=("transformer", "gru"), default="transformer")
     parser.add_argument("--belief-stream-every", type=int, default=1)
     parser.add_argument("--belief-stream-steps", type=int, default=4)
     parser.add_argument("--belief-stream-batch-size", type=int, default=256)
@@ -207,10 +228,12 @@ class _PolicyAuxRow:
     encoded_obs: managym.ObservationBatch
     deck_prior: Tensor
     revealed: Tensor
+    signals: Tensor
     hand_size: int
     lib_size: int
     target_deck: Tensor
     target_hand: Tensor
+    history: BeliefHistorySnapshot
 
 
 def _copy_limits_for_catalog(catalog: HumanDeckCatalog) -> Tensor:
@@ -282,8 +305,12 @@ def _step_replay_samples(
     sample_stride: int,
     capture_obs: bool,
     obs_space: ObservationSpec,
+    max_history_steps: int = MAX_HISTORY_STEPS,
 ) -> list[_SampledStep]:
-    buffers = (BeliefHistoryBuffer(len(card_names)), BeliefHistoryBuffer(len(card_names)))
+    buffers = (
+        BeliefHistoryBuffer(len(card_names), max_steps=max_history_steps),
+        BeliefHistoryBuffer(len(card_names), max_steps=max_history_steps),
+    )
     sampled: list[_SampledStep] = []
     for step_idx, raw_act in enumerate(actions[:_MAX_REPLAY_ACTIONS]):
         if not isinstance(raw_act, int):
@@ -351,6 +378,7 @@ class BeliefStreamTrainer:
             embedding=build_program_card_encoder(catalog.card_names),
             dropout=0.2,
             use_history=True,
+            history_mode=spec.encoder_kind,
         ).to(self._device)
         self.deck_scorer = DeckScorer(
             build_program_card_encoder(catalog.card_names), width=32, layers=2, heads=4, dropout=0.3
@@ -395,6 +423,29 @@ class BeliefStreamTrainer:
             device=self._device,
         ):
             _LOGGER.info("restored DeckScorer weights from %s", belief_dir / "deck_scorer.pt")
+
+    def build_memory_provider(
+        self,
+        *,
+        memory_mode: MemoryMode,
+        device: str | torch.device = "cpu",
+    ) -> LiveBeliefMemory:
+        return LiveBeliefMemory(
+            self.belief_net,
+            memory_mode=memory_mode,
+            card_names=self.prior.card_names,
+            prior=self.prior,
+            device=device,
+            clone_model=True,
+        )
+
+    @torch.no_grad()
+    def sync_memory_provider(self, provider: LiveBeliefMemory) -> None:
+        provider.sync_from(self.belief_net)
+
+    @torch.no_grad()
+    def frozen_belief_state_dict(self) -> dict[str, Tensor]:
+        return export_frozen_belief_state(self.belief_net)
 
     def save_checkpoints(self) -> None:
         belief_dir = self._layout.root / "belief"
@@ -454,10 +505,12 @@ class BeliefStreamTrainer:
                         encoded_obs=item[7],
                         deck_prior=prior_row,
                         revealed=item[0],
+                        signals=item[1],
                         hand_size=item[2],
                         lib_size=item[3],
                         target_deck=item[4],
                         target_hand=item[5],
+                        history=item[6],
                     )
                 )
 
@@ -486,6 +539,7 @@ class BeliefStreamTrainer:
                 sample_stride=self.spec.sample_stride,
                 capture_obs=capture_obs,
                 obs_space=self._obs_space,
+                max_history_steps=GRU_HISTORY_STEPS if self.spec.encoder_kind == "gru" else MAX_HISTORY_STEPS,
             )
         except engine_error_types():
             return False
@@ -582,11 +636,25 @@ class BeliefStreamTrainer:
         prepared = move_to_device(agent.prepare(batch_obs), self._device)
         deck_p = torch.stack([r.deck_prior for r in picked]).to(self._device)
         rev = torch.stack([r.revealed for r in picked]).to(self._device)
+        sig = torch.stack([r.signals for r in picked]).to(self._device)
         h_sz = torch.tensor([r.hand_size for r in picked], dtype=torch.int64, device=self._device)
         l_sz = torch.tensor([r.lib_size for r in picked], dtype=torch.int64, device=self._device)
         t_deck = torch.stack([r.target_deck for r in picked]).to(self._device)
         t_hand = torch.stack([r.target_hand for r in picked]).to(self._device)
         limits_dev = None if self.prior.copy_limits is None else self.prior.copy_limits.to(device=self._device)
+        if agent.policy_spec.memory_mode != "none":
+            hist = pack_history_batches([r.history for r in picked]).to(self._device)
+            prepared = self._attach_detached_memory(
+                prepared,
+                memory_mode=agent.policy_spec.memory_mode,
+                deck_prior=deck_p,
+                revealed=rev,
+                signals=sig,
+                hand_size=h_sz,
+                lib_size=l_sz,
+                copy_limits=limits_dev,
+                history=hist,
+            )
         weight = self.spec.policy_aux_weight
         aux_head = self.policy_aux_head
         aux_opt = self._aux_opt
@@ -614,6 +682,45 @@ class BeliefStreamTrainer:
             return weight * raw_loss
 
         return _aux_loss
+
+    @torch.no_grad()
+    def _attach_detached_memory(
+        self,
+        prepared: PreparedBatch[Tensor],
+        *,
+        memory_mode: MemoryMode,
+        deck_prior: Tensor,
+        revealed: Tensor,
+        signals: Tensor,
+        hand_size: Tensor,
+        lib_size: Tensor,
+        copy_limits: Tensor | None,
+        history: BeliefHistoryBatch,
+    ) -> PreparedBatch[Tensor]:
+        was_training = self.belief_net.training
+        self.belief_net.eval()
+        try:
+            belief_hidden: Tensor | None = None
+            expected_hand_vec: Tensor | None = None
+            if memory_mode in ("gru_film", "both"):
+                _, h_final = self.belief_net.encode_history_sequence(history)
+                belief_hidden = h_final[-1].detach()
+            if memory_mode in ("expected_hand", "both"):
+                _, hand_probs = self.belief_net(
+                    deck_prior,
+                    revealed,
+                    signals,
+                    hand_size,
+                    lib_size,
+                    copy_limits=copy_limits,
+                    history=history,
+                )
+                table = self.belief_net.encode_card_table(deck_prior.shape[1], device=self._device)
+                if table is not None:
+                    expected_hand_vec = compute_expected_hand_vec(hand_probs, table).detach()
+            return replace(prepared, belief_hidden=belief_hidden, expected_hand_vec=expected_hand_vec)
+        finally:
+            self.belief_net.train(was_training)
 
     def evaluate_and_save(self, update_idx: int) -> dict[str, object] | None:
         self.save_checkpoints()

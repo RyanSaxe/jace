@@ -29,6 +29,7 @@ __all__ = (
     "ColumnKind",
     "ColumnReading",
     "LayoutSpec",
+    "MemoryMode",
     "ObservationSpec",
     "PolicySpec",
     "Reading",
@@ -48,6 +49,7 @@ __all__ = (
 
 type Array = np.ndarray
 type BackboneKind = Literal["legacy", "modern"]
+type MemoryMode = Literal["none", "gru_film", "expected_hand", "both"]
 type ValueKind = Literal["categorical_wdl"]
 type ValueAggregation = Literal["masked_mean"]
 
@@ -361,6 +363,19 @@ def _parse_backbone(raw: object) -> BackboneKind:
     raise ValueError(msg)
 
 
+def _parse_memory_mode(raw: object) -> MemoryMode:
+    if raw == "none":
+        return "none"
+    if raw == "gru_film":
+        return "gru_film"
+    if raw == "expected_hand":
+        return "expected_hand"
+    if raw == "both":
+        return "both"
+    msg = f"unsupported memory_mode {raw!r}; expected 'none', 'gru_film', 'expected_hand', or 'both'"
+    raise ValueError(msg)
+
+
 def _swiglu_hidden_dim(hidden_dim: int) -> int:
     raw = (8 * hidden_dim) // 3
     return max(64, ((raw + 32) // 64) * 64)
@@ -379,6 +394,24 @@ class PolicySpec:
     backbone: BackboneKind = "legacy"
     value_kind: ValueKind = "categorical_wdl"
     value_aggregation: ValueAggregation = "masked_mean"
+    memory_mode: MemoryMode = "none"
+    memory_dim: int = 0
+    expected_hand_dim: int = 0
+
+    def __post_init__(self) -> None:
+        _parse_memory_mode(self.memory_mode)
+        if self.memory_dim < 0 or self.expected_hand_dim < 0:
+            msg = (
+                "memory dimensions must be non-negative, got "
+                f"memory_dim={self.memory_dim}, expected_hand_dim={self.expected_hand_dim}"
+            )
+            raise ValueError(msg)
+        if self.memory_mode in ("gru_film", "both") and self.memory_dim <= 0:
+            msg = f"memory_dim must be > 0 when memory_mode={self.memory_mode!r}, got {self.memory_dim}"
+            raise ValueError(msg)
+        if self.memory_mode in ("expected_hand", "both") and self.expected_hand_dim <= 0:
+            msg = f"expected_hand_dim must be > 0 when memory_mode={self.memory_mode!r}, got {self.expected_hand_dim}"
+            raise ValueError(msg)
 
     @property
     def effective_feedforward_dim(self) -> int:
@@ -406,6 +439,10 @@ class PolicySpec:
         }
         if self.feedforward_dim is not None:
             payload["attention_feedforward_dim"] = self.feedforward_dim
+        if self.memory_mode != "none":
+            payload["memory_mode"] = self.memory_mode
+            payload["memory_dim"] = self.memory_dim
+            payload["expected_hand_dim"] = self.expected_hand_dim
         return payload
 
     @classmethod
@@ -421,6 +458,9 @@ class PolicySpec:
             stream_norm=bool(raw.get("stream_norm", False)),
             definition_names=bool(raw.get("definition_names", True)),
             backbone=_parse_backbone(raw.get("backbone", "legacy")),
+            memory_mode=_parse_memory_mode(raw.get("memory_mode", "none")),
+            memory_dim=_int_field(raw, "memory_dim", default=0),
+            expected_hand_dim=_int_field(raw, "expected_hand_dim", default=0),
         )
 
 

@@ -28,6 +28,7 @@ from jace.collect.decks import (
     needs_curriculum_refresh,
     top_card_pool,
 )
+from jace.collect.memory import LiveBeliefMemory, load_live_belief_memory_for_checkpoint
 from jace.rl.rollout import (
     GameErrorPolicy,
     RolloutBatch,
@@ -37,10 +38,11 @@ from jace.rl.rollout import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
     from multiprocessing.process import BaseProcess
     from pathlib import Path
 
-    from jace.policy import BackboneKind, ObservationSpec, PolicyNet
+    from jace.policy import BackboneKind, MemoryMode, ObservationSpec, PolicyNet
     from jace.rl.pool import SnapshotEntry
 
 __all__ = (
@@ -51,7 +53,9 @@ __all__ = (
 _POLL_TIMEOUT_S = 5.0
 _GAME_ERROR_POLICY = GameErrorPolicy(threshold=0.05, window=200, warmup=100, recover_capacity=True)
 
-type _WorkerTask = tuple[int, dict[str, torch.Tensor], dict[str, torch.Tensor] | None] | None
+type _WorkerTask = (
+    tuple[int, dict[str, torch.Tensor], dict[str, torch.Tensor] | None, dict[str, torch.Tensor] | None] | None
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +93,10 @@ class WorkerPoolConfig:
     backbone: BackboneKind = "legacy"
     stream_norm: bool = False
     focus_film: bool = False
+    memory_mode: MemoryMode = "none"
+    memory_dim: int = 0
+    expected_hand_dim: int = 0
+    belief_dir: Path | None = None
     seed: int = 1
     games_path: Path | None = None
     record_fraction: float = 0.0
@@ -109,10 +117,27 @@ def _build_worker_agent(cfg: WorkerPoolConfig) -> tuple[PolicyNet, ObservationSp
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         backbone=cfg.backbone,
+        memory_mode=cfg.memory_mode,
+        memory_dim=cfg.memory_dim,
+        expected_hand_dim=cfg.expected_hand_dim,
         bucketed_shapes=True,
         live_tokens=False,
     )
     return agent.eval(), obs_space
+
+
+def _open_worker_memory(cfg: WorkerPoolConfig) -> LiveBeliefMemory | None:
+    if cfg.memory_mode == "none":
+        return None
+    if cfg.belief_dir is None:
+        msg = f"WorkerPoolConfig with memory_mode={cfg.memory_mode!r} requires belief_dir"
+        raise ValueError(msg)
+    return load_live_belief_memory_for_checkpoint(
+        cfg.belief_dir / "belief_net.pt",
+        memory_mode=cfg.memory_mode,
+        belief_dir=cfg.belief_dir,
+        device="cpu",
+    )
 
 
 def _build_worker_deck_source(
@@ -195,6 +220,7 @@ def _run_worker_loop(
     )
     agent, obs_space = _build_worker_agent(cfg)
     opponent = _build_worker_agent(cfg)[0] if cfg.enable_snapshots else None
+    memory_provider = _open_worker_memory(cfg)
     rng = np.random.default_rng(worker_seed + 500)
     # Only rank 0 writes Academy training replays so processes never interleave JSONL lines.
     games_path = cfg.games_path if rank == 0 else None
@@ -214,7 +240,7 @@ def _run_worker_loop(
             task = req_queue.get()
             if task is None:
                 break
-            update_idx, agent_weights, opp_weights = task
+            update_idx, agent_weights, opp_weights, belief_weights = task
             if _should_refresh_shard(cfg, has_catalog=catalog is not None, update_idx=update_idx):
                 collector.close()
                 refresh_seed = worker_seed + update_idx * 37
@@ -232,6 +258,8 @@ def _run_worker_loop(
                 )
             agent.load_state_dict(agent_weights)
             agent.clear_cache()
+            if memory_provider is not None and belief_weights is not None:
+                memory_provider.sync_state_dict(belief_weights)
             if opp_weights is not None and opponent is not None:
                 opponent.load_state_dict(opp_weights)
                 opponent.clear_cache()
@@ -251,9 +279,10 @@ def _run_worker_loop(
                     cfg=snap_cfg,
                     steps_per_env=cfg.steps_per_env,
                     rng=rng,
+                    memory_provider=memory_provider,
                 )
             else:
-                batch = collector.collect(agent, steps_per_env=cfg.steps_per_env)
+                batch = collector.collect(agent, steps_per_env=cfg.steps_per_env, memory_provider=memory_provider)
             res_queue.put(_WorkerBatch(rank, batch))
     finally:
         collector.close()
@@ -286,13 +315,20 @@ class MultiProcessCollector:
     _req_queues: list[mp.Queue[_WorkerTask]]
     _res_queue: mp.Queue[_WorkerResult]
     _procs: list[BaseProcess]
+    _get_belief_state: Callable[[], Mapping[str, torch.Tensor]] | None
     _closed: bool
 
-    def __init__(self, cfg: WorkerPoolConfig) -> None:
+    def __init__(
+        self,
+        cfg: WorkerPoolConfig,
+        *,
+        get_belief_state: Callable[[], Mapping[str, torch.Tensor]] | None = None,
+    ) -> None:
         if cfg.num_workers < 1:
             msg = f"num_workers must be >= 1, got {cfg.num_workers}"
             raise ValueError(msg)
         self._cfg = cfg
+        self._get_belief_state = get_belief_state
         ctx = mp.get_context("spawn")
         self._req_queues = [ctx.Queue() for _ in range(cfg.num_workers)]
         self._res_queue = ctx.Queue()
@@ -351,8 +387,13 @@ class MultiProcessCollector:
         """
         agent_weights = {key: tensor.detach().to("cpu") for key, tensor in agent.state_dict().items()}
         opp_weights = None if opponent_entry is None else opponent_entry.state
+        belief_weights = (
+            None
+            if self._get_belief_state is None
+            else {key: tensor.detach().to("cpu") for key, tensor in self._get_belief_state().items()}
+        )
         for queue in self._req_queues:
-            queue.put((update_idx, agent_weights, opp_weights))
+            queue.put((update_idx, agent_weights, opp_weights, belief_weights))
         ordered: dict[int, RolloutBatch] = {}
         for _ in range(self._cfg.num_workers):
             item = self._get_result()

@@ -135,10 +135,15 @@ def save_policy_checkpoint(
     checkpoint_path = layout.checkpoint_path(iteration)
     save_policy(agent, obs_space, path=checkpoint_path, extra=extra)
     spec_path = layout.policy_spec_path(iteration)
+    config: dict[str, object] = {"deterministic": deterministic, "backbone": agent.policy_spec.backbone}
+    if agent.policy_spec.memory_mode != "none":
+        config["memory_mode"] = agent.policy_spec.memory_mode
+        config["memory_dim"] = agent.policy_spec.memory_dim
+        config["expected_hand_dim"] = agent.policy_spec.expected_hand_dim
     spec = {
         "provider": "jace",
         "artifact": str(checkpoint_path.resolve()),
-        "config": {"deterministic": deterministic, "backbone": agent.policy_spec.backbone},
+        "config": config,
     }
     spec_path.write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n")
     return checkpoint_path, spec_path

@@ -153,6 +153,38 @@ def _zero_linear(in_dim: int, out_dim: int) -> nn.Linear:
     return layer
 
 
+class _MemoryFiLM(nn.Module):
+    def __init__(self, input_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(input_dim)
+        self.in_proj = layer_init(nn.Linear(input_dim, hidden_dim))
+        self.out_proj = _zero_linear(hidden_dim, 2 * hidden_dim)
+
+    @override
+    def forward(self, cond: Tensor) -> tuple[Tensor, Tensor]:
+        hidden = nn.functional.silu(self.in_proj(self.norm(cond)))
+        delta_gamma, delta_beta = self.out_proj(hidden).chunk(2, dim=-1)
+        return delta_gamma, delta_beta
+
+
+def _validate_memory_input(
+    tensor: Tensor | None,
+    *,
+    name: str,
+    memory_mode: str,
+    batch_size: int,
+    expected_dim: int,
+) -> Tensor:
+    if tensor is None:
+        msg = f"PolicyNet with memory_mode={memory_mode!r} requires PreparedBatch.{name}"
+        raise ValueError(msg)
+    expected = (batch_size, expected_dim)
+    if tuple(tensor.shape) != expected:
+        msg = f"{name} must have shape {expected}, got {tuple(tensor.shape)}"
+        raise ValueError(msg)
+    return tensor
+
+
 def _init_dims(spec: ObservationSpec, layout: LayoutSpec) -> tuple[int, int, int, int, int, int, int, int, int]:
     player_w = layout.numeric_width("agent_player")
     card_w = layout.numeric_width("agent_cards")
@@ -301,6 +333,14 @@ class PolicyNet(nn.Module):
         )
         self.focus_film: nn.Linear | None = (
             layer_init(nn.Linear(obs_spec.max_focus_objects * d, d, bias=False)) if policy_spec.focus_film else None
+        )
+        self.memory_film: _MemoryFiLM | None = (
+            _MemoryFiLM(policy_spec.memory_dim, d) if policy_spec.memory_mode in ("gru_film", "both") else None
+        )
+        self.expected_hand_film: _MemoryFiLM | None = (
+            _MemoryFiLM(policy_spec.expected_hand_dim, d)
+            if policy_spec.memory_mode in ("expected_hand", "both")
+            else None
         )
         self._lookup_cache: tuple[tuple[tuple[str, int, int], ...], LookupTables] | None = None
         self._program_cache: Tensor | None = None
@@ -499,6 +539,37 @@ class PolicyNet(nn.Module):
         pooled = projected.sum(dim=1) / validity.sum(dim=1, keepdim=True)
         return self.value_head[5](self.value_head[4](self.value_head[3](pooled)))
 
+    def _apply_memory_conditioning(self, obs: PreparedBatch[Tensor], encoded: Tensor, *, validity: Tensor) -> Tensor:
+        if self.memory_film is None and self.expected_hand_film is None:
+            return encoded
+        batch_size = encoded.shape[0]
+        delta_gamma: Tensor | None = None
+        delta_beta: Tensor | None = None
+        if self.memory_film is not None:
+            h = _validate_memory_input(
+                obs.belief_hidden,
+                name="belief_hidden",
+                memory_mode=self.policy_spec.memory_mode,
+                batch_size=batch_size,
+                expected_dim=self.policy_spec.memory_dim,
+            )
+            delta_gamma, delta_beta = self.memory_film(h.to(device=encoded.device, dtype=encoded.dtype))
+        if self.expected_hand_film is not None:
+            eh = _validate_memory_input(
+                obs.expected_hand_vec,
+                name="expected_hand_vec",
+                memory_mode=self.policy_spec.memory_mode,
+                batch_size=batch_size,
+                expected_dim=self.policy_spec.expected_hand_dim,
+            )
+            dg, db = self.expected_hand_film(eh.to(device=encoded.device, dtype=encoded.dtype))
+            delta_gamma = dg if delta_gamma is None else delta_gamma + dg
+            delta_beta = db if delta_beta is None else delta_beta + db
+        if delta_gamma is None or delta_beta is None:
+            return encoded
+        mask = validity.unsqueeze(-1).to(dtype=encoded.dtype)
+        return (encoded * (1.0 + delta_gamma.unsqueeze(1)) + delta_beta.unsqueeze(1)) * mask
+
     def forward_distribution(self, obs: PreparedBatch[Tensor]) -> tuple[Tensor, Tensor]:
         if obs.guard is not None:
             obs.guard(self)
@@ -512,6 +583,7 @@ class PolicyNet(nn.Module):
             programs = self._program_cache
         state = self._embed_objects(obs, programs)
         encoded = self._attend_objects(obs, state)
+        encoded = self._apply_memory_conditioning(obs, encoded, validity=state.validity)
         logits = self._score_actions(obs, encoded, state=state)
         wdl_logits = self._value_logits(encoded, state.validity)
         return logits, wdl_logits
@@ -555,17 +627,37 @@ class PolicyScope:
         self.net.clear_cache()
 
     @torch.no_grad()
-    def prepare(self, batch: managym.ObservationBatch) -> PreparedBatch[Tensor]:
+    def prepare(
+        self,
+        batch: managym.ObservationBatch,
+        *,
+        belief_hidden: Tensor | None = None,
+        expected_hand_vec: Tensor | None = None,
+    ) -> PreparedBatch[Tensor]:
         if self._closed:
             msg = "inference scope is closed"
             raise RuntimeError(msg)
         host = self.net.prepare(batch, inference=True, include_programs=not self.cache_catalog)
-        return replace(move_to_device(host, self.device), guard=self._check)
+        moved = move_to_device(host, self.device)
+        return replace(
+            moved,
+            guard=self._check,
+            belief_hidden=None if belief_hidden is None else belief_hidden.to(device=self.device),
+            expected_hand_vec=None if expected_hand_vec is None else expected_hand_vec.to(device=self.device),
+        )
 
     @torch.no_grad()
-    def evaluate_observations(self, observations: Sequence[managym.Observation]) -> tuple[Tensor, Tensor]:
+    def evaluate_observations(
+        self,
+        observations: Sequence[managym.Observation],
+        *,
+        belief_hidden: Tensor | None = None,
+        expected_hand_vec: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
         encoded = encode_observations(observations, self.net.obs_spec)
-        return self.net.forward_distribution(self.prepare(encoded))
+        return self.net.forward_distribution(
+            self.prepare(encoded, belief_hidden=belief_hidden, expected_hand_vec=expected_hand_vec)
+        )
 
 
 @torch.no_grad()
@@ -574,6 +666,8 @@ def evaluate_observation(
     obs: managym.Observation,
     *,
     obs_spec: ObservationSpec | None = None,
+    belief_hidden: Tensor | None = None,
+    expected_hand_vec: Tensor | None = None,
 ) -> tuple[tuple[float, ...], float]:
     count = len(obs.action_space.actions)
     if count <= 0:
@@ -581,6 +675,8 @@ def evaluate_observation(
     base_spec = scope.net.obs_spec if obs_spec is None else obs_spec
     active_spec = replace(base_spec, max_actions=count) if count > base_spec.max_actions else base_spec
     encoded = encode_observations([obs], active_spec)
-    logits, signed_value = scope.net(scope.prepare(encoded))
+    logits, signed_value = scope.net(
+        scope.prepare(encoded, belief_hidden=belief_hidden, expected_hand_vec=expected_hand_vec)
+    )
     probs = torch.softmax(logits[0, :count], dim=-1).cpu().tolist()
     return tuple(float(p) for p in probs), float(signed_value[0].item())

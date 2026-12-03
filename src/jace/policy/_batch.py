@@ -121,6 +121,8 @@ class PreparedBatch[A]:
     live_index: A | None = None
     live_offsets: A | None = None
     guard: Callable[[object], None] | None = None
+    belief_hidden: A | None = None
+    expected_hand_vec: A | None = None
 
 
 def _to_dev(arr: Array, device: torch.device) -> torch.Tensor:
@@ -248,4 +250,6 @@ def move_to_device(batch: PreparedBatch[Array], device: torch.device) -> Prepare
         live_index=None if batch.live_index is None else _to_dev(batch.live_index, device),
         live_offsets=None if batch.live_offsets is None else _to_dev(batch.live_offsets, device),
         guard=batch.guard,
+        belief_hidden=None if batch.belief_hidden is None else _to_dev(batch.belief_hidden, device),
+        expected_hand_vec=None if batch.expected_hand_vec is None else _to_dev(batch.expected_hand_vec, device),
     )

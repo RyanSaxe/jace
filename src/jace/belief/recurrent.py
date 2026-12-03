@@ -7,8 +7,9 @@ into a fixed-width step vector `step_t`, then updates `h_t = GRU(h_{t-1}, step_t
 
 Supports both batched trajectory encoding `[B, T, ...]` for GPU training and
 single-step stateful `step(step_input, hidden=h_prev)` for O(1) live inference
-with unbounded horizon. Zero parameters depend on catalog size `C`, so trained
-weights transfer zero-shot across sets with different card counts.
+with unbounded horizon, plus `compute_expected_hand_vec` for set-agnostic
+expected-hand embedding summaries `sum_c p_hand(c) * emb(c)`. Zero parameters
+depend on catalog size `C`, so trained weights transfer zero-shot across sets.
 """
 
 from __future__ import annotations
@@ -25,12 +26,32 @@ from jace.belief.history import (
     PublicStepInput,
 )
 
-__all__ = ("RecurrentHistoryEncoder",)
+__all__ = (
+    "RecurrentHistoryEncoder",
+    "compute_expected_hand_vec",
+)
 
 _UNBATCHED_EVENT_NDIM = 1
 _BATCHED_EVENT_NDIM = 2
 _UNBATCHED_HIDDEN_NDIM = 2
 _BATCHED_HIDDEN_NDIM = 3
+_EMBED_TABLE_NDIM = 2
+
+
+def compute_expected_hand_vec(hand_probs: Tensor, card_embeddings: Tensor) -> Tensor:
+    if card_embeddings.ndim != _EMBED_TABLE_NDIM:
+        msg = f"card_embeddings must be 2D [C, E], got shape {tuple(card_embeddings.shape)}"
+        raise ValueError(msg)
+    if hand_probs.ndim not in (_UNBATCHED_EVENT_NDIM, _BATCHED_EVENT_NDIM):
+        msg = f"hand_probs must be 1D [C] or 2D [B, C], got shape {tuple(hand_probs.shape)}"
+        raise ValueError(msg)
+    if hand_probs.shape[-1] != card_embeddings.shape[0]:
+        msg = (
+            f"hand_probs catalog width ({hand_probs.shape[-1]}) does not match "
+            f"card_embeddings rows ({card_embeddings.shape[0]})"
+        )
+        raise ValueError(msg)
+    return hand_probs.to(device=card_embeddings.device, dtype=card_embeddings.dtype) @ card_embeddings
 
 
 def _pool_public_zones(

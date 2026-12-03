@@ -3,8 +3,9 @@
 Replaces upstream `manabot` rollout collection, `UniformDecks`, and `GameErrorPolicy`
 with a compact, strictly layered collector built on `managym.recording.RecordedVectorEnv`
 and `jace.policy.PolicyNet`. Supports native multi-threaded Rust stepping, rotating
-deck rosters, cross-balanced frozen-snapshot opponents, slot-level panic and capacity
-isolation, and native `managym.ObservationBatch` gathering for zero-copy IPC.
+deck rosters, cross-balanced frozen-snapshot opponents, optional recurrent memory
+providers (`RolloutMemoryProvider`), slot-level panic and capacity isolation, and
+native `managym.ObservationBatch` gathering for zero-copy IPC.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import logging
 from collections import deque
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Protocol, Self
 
 import managym
 import numpy as np
@@ -40,9 +41,23 @@ __all__ = (
     "RolloutBatch",
     "RolloutCollector",
     "RolloutCollectorConfig",
+    "RolloutMemoryProvider",
     "collect_snapshot_rollout",
     "concat_observation_batches",
 )
+
+
+class RolloutMemoryProvider(Protocol):
+    def step_batch(
+        self,
+        obs_batch: managym.ObservationBatch,
+        *,
+        slot_keys: Sequence[tuple[int, int]],
+        device: torch.device,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]: ...
+
+    def reset(self, env_row: int | None = None) -> None: ...
+
 
 _LOGGER = logging.getLogger(__name__)
 _CROSS_BALANCED_STRIDE = 4
@@ -157,6 +172,16 @@ class _GameErrorTracker:
                 raise RuntimeError(msg)
 
 
+def _concat_optional_arrays(arrays: Sequence[np.ndarray | None], *, name: str) -> np.ndarray | None:
+    present = [arr for arr in arrays if arr is not None]
+    if not present:
+        return None
+    if len(present) != len(arrays):
+        msg = f"cannot concatenate RolloutBatches with mixed presence of {name}"
+        raise ValueError(msg)
+    return np.concatenate(present, axis=0)
+
+
 @dataclass(frozen=True, slots=True)
 class RolloutBatch:
     observations: managym.ObservationBatch
@@ -167,6 +192,8 @@ class RolloutBatch:
     outcome_probabilities: np.ndarray
     action_counts: np.ndarray
     behavior_log_probs: np.ndarray
+    belief_hidden: np.ndarray | None = None
+    expected_hand_vec: np.ndarray | None = None
 
     def behavior_log_prob_matrix(self, indexes: np.ndarray, *, width: int) -> np.ndarray:
         offsets = np.empty(len(self.action_counts) + 1, dtype=np.int64)
@@ -195,6 +222,10 @@ class RolloutBatch:
             outcome_probabilities=np.concatenate([part.outcome_probabilities for part in parts], axis=0),
             action_counts=np.concatenate([part.action_counts for part in parts], axis=0),
             behavior_log_probs=np.concatenate([part.behavior_log_probs for part in parts], axis=0),
+            belief_hidden=_concat_optional_arrays([part.belief_hidden for part in parts], name="belief_hidden"),
+            expected_hand_vec=_concat_optional_arrays(
+                [part.expected_hand_vec for part in parts], name="expected_hand_vec"
+            ),
         )
 
 
@@ -220,6 +251,8 @@ class _StepRecord:
     log_probs: np.ndarray
     reward: float = 0.0
     done: bool = False
+    belief_hidden: np.ndarray | None = None
+    expected_hand_vec: np.ndarray | None = None
 
 
 def _autocast(precision: PrecisionKind, device: torch.device) -> AbstractContextManager[object]:
@@ -245,8 +278,10 @@ def _sample_policy(
     *,
     rng: torch.Generator,
     precision: PrecisionKind,
+    belief_hidden: torch.Tensor | None = None,
+    expected_hand_vec: torch.Tensor | None = None,
 ) -> tuple[list[int], list[float], np.ndarray, list[np.ndarray]]:
-    prepared = scope.prepare(obs_batch)
+    prepared = scope.prepare(obs_batch, belief_hidden=belief_hidden, expected_hand_vec=expected_hand_vec)
     with _autocast(precision, scope.device):
         logits, wdl_logits = scope.net.forward_distribution(prepared)
     logits_f = logits.float()
@@ -270,6 +305,15 @@ def _sample_policy(
     )
 
 
+def _reset_memory(
+    row: int | None,
+    *providers: RolloutMemoryProvider | None,
+) -> None:
+    for provider in providers:
+        if provider is not None:
+            provider.reset(row)
+
+
 def _seat_reward(winner: int | None, seat: int) -> float:
     if winner is None:
         return 0.0
@@ -291,6 +335,20 @@ def _build_rollout_batch(streams: list[list[_StepRecord]]) -> RolloutBatch:
     outcome_probs = np.stack([rec.outcome_probs for rec in flat], axis=0).reshape(n_rows, 1, 3)
     action_counts = np.fromiter((len(rec.log_probs) for rec in flat), dtype=np.int32, count=n_rows)
     behavior_log_probs = np.concatenate([rec.log_probs for rec in flat], axis=0).astype(np.float32, copy=False)
+    belief_hidden = (
+        np.stack([rec.belief_hidden for rec in flat if rec.belief_hidden is not None], axis=0).astype(
+            np.float32, copy=False
+        )
+        if flat[0].belief_hidden is not None
+        else None
+    )
+    expected_hand_vec = (
+        np.stack([rec.expected_hand_vec for rec in flat if rec.expected_hand_vec is not None], axis=0).astype(
+            np.float32, copy=False
+        )
+        if flat[0].expected_hand_vec is not None
+        else None
+    )
     return RolloutBatch(
         observations=obs_batch,
         actions=actions,
@@ -300,6 +358,8 @@ def _build_rollout_batch(streams: list[list[_StepRecord]]) -> RolloutBatch:
         outcome_probabilities=outcome_probs,
         action_counts=action_counts,
         behavior_log_probs=behavior_log_probs,
+        belief_hidden=belief_hidden,
+        expected_hand_vec=expected_hand_vec,
     )
 
 
@@ -363,12 +423,15 @@ class RolloutCollector:
         self._needs_refill: set[int] = set()
         self._closed = False
 
-    def _refill_active(self, completed: list[bool]) -> None:
+    def _refill_active(self, completed: list[bool], *, memory_provider: RolloutMemoryProvider | None = None) -> None:
         refill = [row for row in sorted(self._needs_refill) if not completed[row]]
         if not refill:
             return
         self._env.load_slots_into_buffers([managym.SlotLoad.fresh(row) for row in refill])
         self._needs_refill.difference_update(refill)
+        if memory_provider is not None:
+            for row in refill:
+                memory_provider.reset(row)
 
     def _route_actions(
         self,
@@ -379,6 +442,8 @@ class RolloutCollector:
         learner_scope: PolicyScope,
         opponent_scope: PolicyScope | None,
         current_game: list[list[list[_StepRecord]]],
+        memory_provider: RolloutMemoryProvider | None = None,
+        opponent_memory_provider: RolloutMemoryProvider | None = None,
     ) -> list[int]:
         actions = [0] * self._cfg.num_envs
         if opponent_scope is None or self._learner_seats is None:
@@ -389,16 +454,63 @@ class RolloutCollector:
             opp_rows = [row for row in active_rows if acting[row] != self._learner_seats[row]]
         if learner_rows:
             obs_batch = _gather_active_batch(all_rows, learner_rows)
-            acts, vals, wdls, logs = _sample_policy(
-                learner_scope, obs_batch, rng=self._rng, precision=self._cfg.precision
+            h_t, eh_t = (
+                memory_provider.step_batch(
+                    obs_batch,
+                    slot_keys=[(row, acting[row]) for row in learner_rows],
+                    device=learner_scope.device,
+                )
+                if memory_provider is not None
+                else (None, None)
             )
+            acts, vals, wdls, logs = _sample_policy(
+                learner_scope,
+                obs_batch,
+                rng=self._rng,
+                precision=self._cfg.precision,
+                belief_hidden=h_t,
+                expected_hand_vec=eh_t,
+            )
+            h_np = None if h_t is None else h_t.detach().cpu().numpy().astype(np.float32, copy=False)
+            eh_np = None if eh_t is None else eh_t.detach().cpu().numpy().astype(np.float32, copy=False)
             for idx, row in enumerate(learner_rows):
                 actions[row] = acts[idx]
                 seat = acting[row]
-                current_game[row][seat].append(_StepRecord(all_rows[row], acts[idx], vals[idx], wdls[idx], logs[idx]))
+                current_game[row][seat].append(
+                    _StepRecord(
+                        all_rows[row],
+                        acts[idx],
+                        vals[idx],
+                        wdls[idx],
+                        logs[idx],
+                        belief_hidden=None if h_np is None else h_np[idx].copy(),
+                        expected_hand_vec=None if eh_np is None else eh_np[idx].copy(),
+                    )
+                )
         if opp_rows and opponent_scope is not None:
             opp_batch = _gather_active_batch(all_rows, opp_rows)
-            opp_acts, _, _, _ = _sample_policy(opponent_scope, opp_batch, rng=self._rng, precision=self._cfg.precision)
+            opp_mem = (
+                opponent_memory_provider
+                if opponent_memory_provider is not None
+                else (memory_provider if opponent_scope.net.policy_spec.memory_mode != "none" else None)
+            )
+            opp_h, opp_eh = (
+                opp_mem.step_batch(
+                    opp_batch,
+                    slot_keys=[(row, acting[row]) for row in opp_rows],
+                    device=opponent_scope.device,
+                )
+                if opp_mem is not None
+                else (None, None)
+            )
+            opp_acts, _, _, _ = _sample_policy(
+                opponent_scope,
+                opp_batch,
+                rng=self._rng,
+                precision=self._cfg.precision,
+                belief_hidden=opp_h,
+                expected_hand_vec=opp_eh,
+            )
             for idx, row in enumerate(opp_rows):
                 actions[row] = opp_acts[idx]
         return actions
@@ -414,6 +526,8 @@ class RolloutCollector:
         committed: list[list[_StepRecord]],
         completed: list[bool],
         steps_per_env: int,
+        memory_provider: RolloutMemoryProvider | None = None,
+        opponent_memory_provider: RolloutMemoryProvider | None = None,
     ) -> None:
         infos = self._env.get_last_info()
         terminated = self._state["terminated"]
@@ -428,6 +542,7 @@ class RolloutCollector:
                 current_game[row][1].clear()
                 game_steps[row] = 0
                 self._needs_refill.add(row)
+                _reset_memory(row, memory_provider, opponent_memory_provider)
                 self._tracker.record(
                     failed=True,
                     seed=seeds[row],
@@ -447,6 +562,7 @@ class RolloutCollector:
                 game_decisions[row] += game_steps[row]
                 game_steps[row] = 0
                 self._needs_refill.add(row)
+                _reset_memory(row, memory_provider, opponent_memory_provider)
                 self._tracker.record(failed=False)
                 completed[row] = game_decisions[row] >= steps_per_env
 
@@ -467,10 +583,16 @@ class RolloutCollector:
         *,
         steps_per_env: int,
         opponent: PolicyNet | None = None,
+        memory_provider: RolloutMemoryProvider | None = None,
+        opponent_memory_provider: RolloutMemoryProvider | None = None,
     ) -> RolloutBatch:
         if self._closed:
             msg = "RolloutCollector is closed"
             raise RuntimeError(msg)
+        if memory_provider is not None:
+            memory_provider.reset()
+        if opponent_memory_provider is not None:
+            opponent_memory_provider.reset()
         n_envs = self._cfg.num_envs
         completed = [False] * n_envs
         game_steps = [0] * n_envs
@@ -484,7 +606,7 @@ class RolloutCollector:
             )
             with opp_ctx as opp_scope:
                 while not all(completed):
-                    self._refill_active(completed)
+                    self._refill_active(completed, memory_provider=memory_provider)
                     all_rows = list(self._env.observation_rows())
                     acting = [int(a) for a in self._env.current_agent_indices()]
                     active_rows = self._active_rows(completed, acting)
@@ -499,6 +621,8 @@ class RolloutCollector:
                         learner_scope=learner_scope,
                         opponent_scope=opp_scope,
                         current_game=current_game,
+                        memory_provider=memory_provider,
+                        opponent_memory_provider=opponent_memory_provider,
                     )
                     self._env.step_isolated_into_buffers(actions, active_mask, self._cfg.error_policy.recover_capacity)
                     self._settle_active(
@@ -510,6 +634,8 @@ class RolloutCollector:
                         committed=committed,
                         completed=completed,
                         steps_per_env=steps_per_env,
+                        memory_provider=memory_provider,
+                        opponent_memory_provider=opponent_memory_provider,
                     )
         return _build_rollout_batch(committed)
 
@@ -545,6 +671,8 @@ def collect_snapshot_rollout(
     cfg: RolloutCollectorConfig,
     steps_per_env: int,
     rng: np.random.Generator,
+    memory_provider: RolloutMemoryProvider | None = None,
+    opponent_memory_provider: RolloutMemoryProvider | None = None,
 ) -> RolloutBatch:
     players = deck_source.players()
     hero = players[int(rng.integers(0, len(players)))]
@@ -553,4 +681,10 @@ def collect_snapshot_rollout(
         hero, villain, num_envs=cfg.num_envs, disclosure=deck_source.disclosure()
     )
     with RolloutCollector(obs_spec, cfg, match_setups=setups, learner_seats=learner_seats) as collector:
-        return collector.collect(agent, steps_per_env=steps_per_env, opponent=opponent)
+        return collector.collect(
+            agent,
+            steps_per_env=steps_per_env,
+            opponent=opponent,
+            memory_provider=memory_provider,
+            opponent_memory_provider=opponent_memory_provider,
+        )

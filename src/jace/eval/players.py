@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import managym
 
+from jace.collect.memory import load_live_belief_memory_for_checkpoint
 from jace.eval.deals import EnsemblePolicyPlayer, PolicyPlayer
 from jace.policy import load_policy
 
@@ -179,6 +180,9 @@ class _PolicyPlayerHandle:
     def needs_decision_memory(self) -> bool:
         return self._player.needs_decision_memory
 
+    def reset_episode(self) -> None:
+        self._player.reset_episode()
+
     def select_action(self, obs: managym.Observation, *, env: managym.Env | None = None) -> int:
         _ = env
         return self._player(obs)
@@ -206,6 +210,9 @@ class _EnsemblePlayerHandle:
     @property
     def needs_decision_memory(self) -> bool:
         return self._ensemble.needs_decision_memory
+
+    def reset_episode(self) -> None:
+        self._ensemble.reset_episode()
 
     def select_action(self, obs: managym.Observation, *, env: managym.Env | None = None) -> int:
         _ = env
@@ -289,19 +296,26 @@ def resolve_player_spec(spec: str, *, runs_dir: Path | None = None) -> PlayerSpe
     return _resolve_single_path(cleaned, runs_dir=runs_dir)
 
 
+def _build_policy_player(path: Path, *, seed: int, deterministic: bool) -> PolicyPlayer:
+    policy, obs_spec = load_policy(path, bucketed_shapes=True)
+    memory = (
+        load_live_belief_memory_for_checkpoint(path, memory_mode=policy.policy_spec.memory_mode)
+        if policy.policy_spec.memory_mode != "none"
+        else None
+    )
+    return PolicyPlayer(policy.eval(), obs_spec, seed=seed, deterministic=deterministic, memory_provider=memory)
+
+
 @contextmanager
 def _open_checkpoint(path: Path, *, seed: int, deterministic: bool) -> Generator[PlayerHandle]:
-    policy, obs_spec = load_policy(path, bucketed_shapes=True)
-    with PolicyPlayer(policy.eval(), obs_spec, seed=seed, deterministic=deterministic) as player:
+    with _build_policy_player(path, seed=seed, deterministic=deterministic) as player:
         yield _PolicyPlayerHandle(player, label=path.stem)
 
 
 @contextmanager
 def _open_ensemble(paths: tuple[Path, ...], *, seed: int, deterministic: bool) -> Generator[PlayerHandle]:
     members = [
-        PolicyPlayer(policy.eval(), obs_spec, seed=seed + idx, deterministic=deterministic)
-        for idx, path in enumerate(paths)
-        for policy, obs_spec in (load_policy(path, bucketed_shapes=True),)
+        _build_policy_player(path, seed=seed + idx, deterministic=deterministic) for idx, path in enumerate(paths)
     ]
     label = "+".join(path.stem for path in paths)
     with EnsemblePolicyPlayer(members, seed=seed, deterministic=deterministic) as ensemble:

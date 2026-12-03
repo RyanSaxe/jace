@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
@@ -20,6 +21,7 @@ import torch
 from jace.policy import (
     ObservationSpec,
     PolicyNet,
+    PreparedBatch,
     move_to_device,
     observation_row_sizes,
     reference_distribution,
@@ -163,6 +165,30 @@ def _minibatch_step(
     return metrics, grad_norm
 
 
+def _attach_rollout_memory(
+    obs_t: PreparedBatch[torch.Tensor],
+    *,
+    batch: RolloutBatch,
+    idx: np.ndarray,
+    device: torch.device,
+) -> PreparedBatch[torch.Tensor]:
+    if batch.belief_hidden is None and batch.expected_hand_vec is None:
+        return obs_t
+    return replace(
+        obs_t,
+        belief_hidden=(
+            None
+            if batch.belief_hidden is None
+            else torch.as_tensor(batch.belief_hidden[idx], dtype=torch.float32, device=device)
+        ),
+        expected_hand_vec=(
+            None
+            if batch.expected_hand_vec is None
+            else torch.as_tensor(batch.expected_hand_vec[idx], dtype=torch.float32, device=device)
+        ),
+    )
+
+
 @torch.no_grad()
 def _cache_old_policy_logs(
     agent: PolicyNet,
@@ -182,7 +208,12 @@ def _cache_old_policy_logs(
         for start in range(0, len(indexes), minibatch_size):
             idx = indexes[start : start + minibatch_size]
             mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
-            obs_t = move_to_device(agent.prepare(mb_obs, inference=True, include_programs=False), device)
+            obs_t = _attach_rollout_memory(
+                move_to_device(agent.prepare(mb_obs, inference=True, include_programs=False), device),
+                batch=batch,
+                idx=idx,
+                device=device,
+            )
             with _forward_autocast(precision, device):
                 logits, _ = agent.forward_distribution(obs_t)
             logs = policy_log_probs(logits.float(), obs_t.legal.bool()).cpu()
@@ -266,7 +297,12 @@ def _run_critic_phase(
             for start in range(0, len(order), config.minibatch_size):
                 idx = order[start : start + config.minibatch_size]
                 mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
-                obs_t = move_to_device(agent.prepare(mb_obs, include_programs=False), device)
+                obs_t = _attach_rollout_memory(
+                    move_to_device(agent.prepare(mb_obs, include_programs=False), device),
+                    batch=batch,
+                    idx=idx,
+                    device=device,
+                )
                 with _forward_autocast(config.precision, device):
                     logits, value_output = agent.forward_distribution(obs_t)
                 logits, value_output = logits.float(), value_output.float()
@@ -399,7 +435,12 @@ def update_step(
             for start in range(0, len(order), config.minibatch_size):
                 idx = order[start : start + config.minibatch_size]
                 mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
-                obs_t = move_to_device(agent.prepare(mb_obs, include_programs=False), device)
+                obs_t = _attach_rollout_memory(
+                    move_to_device(agent.prepare(mb_obs, include_programs=False), device),
+                    batch=batch,
+                    idx=idx,
+                    device=device,
+                )
                 with _forward_autocast(config.precision, device):
                     logits, value_output = agent.forward_distribution(obs_t)
                 logits, value_output = logits.float(), value_output.float()

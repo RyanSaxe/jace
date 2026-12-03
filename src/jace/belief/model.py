@@ -7,9 +7,12 @@ via `jace.modules.encode_real`, and dynamic opponent hand and library sizes
 with no 7-card cap. Its output heads guarantee
 `sum(deck_copies) == opp_hand_size + opp_library_size`,
 `sum(hand_probs) == opp_hand_size`, and `0 <= hand_probs <= deck_copies`, while
-masking out cards exhausted by `copy_limits - revealed_counts <= 0`.
+masking out cards exhausted by `copy_limits - revealed_counts <= 0`. Exposes
+`step_belief` (`BeliefStepOutputs`) for O(1) recurrent hidden-state updates and
+set-agnostic expected-hand embeddings `sum_c p_hand(c) * emb(c)`.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import override
 
@@ -20,7 +23,7 @@ from jace.belief.embeddings import CardTable, CardVectors, own_parameters
 from jace.belief.history import HISTORY_EVENT_DIM, BeliefHistoryBatch, PublicStepInput, age_encoding
 from jace.belief.prior import BayesianDeckPoolPrior, PriorBackend, SetTransformerPrior
 from jace.belief.project import project_belief_overrides
-from jace.belief.recurrent import RecurrentHistoryEncoder
+from jace.belief.recurrent import RecurrentHistoryEncoder, compute_expected_hand_vec
 from jace.belief.types import BeliefState, FormatPrior, HistoryMode, PriorBackendName
 from jace.cards import PackedProgramEncoder
 from jace.modules import encode_real, transformer
@@ -28,6 +31,7 @@ from jace.modules import encode_real, transformer
 __all__ = (
     "GAMEPLAY_SIGNAL_DIM",
     "BeliefNet",
+    "BeliefStepOutputs",
     "belief_loss",
     "evaluate_belief_log_loss",
     "infer_belief_state",
@@ -54,6 +58,15 @@ _ZERO_EPS = 1e-7
 _TOLERANCE = 1e-5
 _PRIOR_FLOOR = 1e-4
 _HISTORY_QUERIES = 2
+
+
+@dataclass(frozen=True, slots=True)
+class BeliefStepOutputs:
+    hidden: Tensor
+    belief_hidden: Tensor
+    deck_copies: Tensor
+    hand_probs: Tensor
+    expected_hand_vec: Tensor | None
 
 
 class BeliefNet(nn.Module):
@@ -143,6 +156,19 @@ class BeliefNet(nn.Module):
         nn.init.zeros_(self.history_fuse.weight)
         nn.init.zeros_(self.history_fuse.bias)
 
+    @property
+    def card_embedding_dim(self) -> int:
+        return 0 if self.embedding is None else self.embedding.width
+
+    def encode_card_table(
+        self,
+        num_cards: int | None = None,
+        *,
+        device: torch.device | None = None,
+    ) -> Tensor | None:
+        target_device = next(self.parameters()).device if device is None else device
+        return self._resolve_card_table(num_cards, device=target_device, card_embeddings=None)
+
     def step_history(
         self,
         step_input: PublicStepInput,
@@ -157,6 +183,47 @@ class BeliefNet(nn.Module):
         card_table = self._resolve_card_table(None, device=device, card_embeddings=card_embeddings)
         card_proj_table = self._project_card_table(card_table)
         return self.recurrent_history.step(step_input, hidden=hidden, card_proj_table=card_proj_table)
+
+    def step_belief(
+        self,
+        step_input: PublicStepInput,
+        *,
+        deck_prior: Tensor,
+        revealed_counts: Tensor,
+        gameplay_signals: Tensor,
+        opp_hand_size: Tensor,
+        opp_library_size: Tensor,
+        hidden: Tensor | None = None,
+        copy_limits: Tensor | None = None,
+        card_embeddings: Tensor | None = None,
+    ) -> BeliefStepOutputs:
+        if self.recurrent_history is None:
+            msg = "step_belief requires BeliefNet(..., use_history=True, history_mode='gru')"
+            raise ValueError(msg)
+        device = deck_prior.device
+        card_table = self._resolve_card_table(deck_prior.shape[1], device=device, card_embeddings=card_embeddings)
+        card_proj_table = self._project_card_table(card_table)
+        h_next = self.recurrent_history.step(step_input, hidden=hidden, card_proj_table=card_proj_table)
+        deck_copies, hand_probs = self._forward_with_tables(
+            deck_prior=deck_prior,
+            revealed_counts=revealed_counts,
+            gameplay_signals=gameplay_signals,
+            opp_hand_size=opp_hand_size,
+            opp_library_size=opp_library_size,
+            copy_limits=copy_limits,
+            history=None,
+            hidden_state=h_next,
+            card_table=card_table,
+            card_proj_table=card_proj_table,
+        )
+        expected_hand_vec = None if card_table is None else compute_expected_hand_vec(hand_probs, card_table)
+        return BeliefStepOutputs(
+            hidden=h_next,
+            belief_hidden=h_next[-1],
+            deck_copies=deck_copies,
+            hand_probs=hand_probs,
+            expected_hand_vec=expected_hand_vec,
+        )
 
     def encode_history_sequence(
         self,
@@ -186,6 +253,37 @@ class BeliefNet(nn.Module):
         hidden_state: Tensor | None = None,
         card_embeddings: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
+        card_table = self._resolve_card_table(
+            deck_prior.shape[1], device=deck_prior.device, card_embeddings=card_embeddings
+        )
+        card_proj_table = self._project_card_table(card_table)
+        return self._forward_with_tables(
+            deck_prior=deck_prior,
+            revealed_counts=revealed_counts,
+            gameplay_signals=gameplay_signals,
+            opp_hand_size=opp_hand_size,
+            opp_library_size=opp_library_size,
+            copy_limits=copy_limits,
+            history=history,
+            hidden_state=hidden_state,
+            card_table=card_table,
+            card_proj_table=card_proj_table,
+        )
+
+    def _forward_with_tables(
+        self,
+        *,
+        deck_prior: Tensor,
+        revealed_counts: Tensor,
+        gameplay_signals: Tensor,
+        opp_hand_size: Tensor,
+        opp_library_size: Tensor,
+        copy_limits: Tensor | None,
+        history: BeliefHistoryBatch | None,
+        hidden_state: Tensor | None,
+        card_table: Tensor | None,
+        card_proj_table: Tensor | None,
+    ) -> tuple[Tensor, Tensor]:
         _validate_belief_inputs(
             deck_prior=deck_prior,
             revealed_counts=revealed_counts,
@@ -198,10 +296,6 @@ class BeliefNet(nn.Module):
         lib_f = opp_library_size.to(device=deck_prior.device, dtype=torch.float32)
         unseen_total = hand_f + lib_f
 
-        card_table = self._resolve_card_table(
-            deck_prior.shape[1], device=deck_prior.device, card_embeddings=card_embeddings
-        )
-        card_proj_table = self._project_card_table(card_table)
         card_repr = self._encode_cards(deck_prior, revealed_counts, card_proj_table=card_proj_table)
         global_ctx = self._encode_global(gameplay_signals, hand_f=hand_f, lib_f=lib_f, unseen_total=unseen_total)
         board_ctx = _summarize_board(card_repr, deck_prior=deck_prior, revealed_counts=revealed_counts)

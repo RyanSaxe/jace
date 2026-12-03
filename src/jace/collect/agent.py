@@ -8,7 +8,7 @@ process constructs identical v11 observation capacities (including optional
 
 from __future__ import annotations
 
-from jace.policy import BackboneKind, ObservationSpec, PolicyNet, PolicySpec
+from jace.policy import BackboneKind, MemoryMode, ObservationSpec, PolicyNet, PolicySpec
 from jace.rl import (
     CreditFn,
     DampedSchedule,
@@ -35,6 +35,9 @@ def build_agent(
     stream_norm: bool = False,
     focus_film: bool = False,
     backbone: BackboneKind = "legacy",
+    memory_mode: MemoryMode = "none",
+    memory_dim: int = 0,
+    expected_hand_dim: int = 0,
     bucketed_shapes: bool = True,
     live_tokens: bool = False,
 ) -> tuple[PolicyNet, ObservationSpec]:
@@ -47,6 +50,9 @@ def build_agent(
         focus_film=focus_film,
         stream_norm=stream_norm,
         backbone=backbone,
+        memory_mode=memory_mode,
+        memory_dim=memory_dim,
+        expected_hand_dim=expected_hand_dim,
     )
     return PolicyNet(obs_spec, policy_spec, bucketed_shapes=bucketed_shapes, live_tokens=live_tokens), obs_spec
 
