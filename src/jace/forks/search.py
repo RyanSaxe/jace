@@ -6,6 +6,14 @@ samples opponent hidden hands from `BeliefState` distributions, and evaluates
 legal root actions across paired CRN worlds in one wide batched forward pass
 per ply.
 
+Supports unified probability-pruned selective search: S1 filters root actions
+with `all`, `uniform_scaled`, `min_p`, or `nucleus` (plus optional
+`root_max_actions`), skipping search when <= 1 action survives and recording
+JSON-safe `0.0` values for pruned actions while restricting final selection to
+surviving candidates; S2 (`selective_split_plies > 0`) selectively splits
+ambiguous early plies under a per-`(world, root_action)` leaf cap and backs up
+expectimax or minimax tree values.
+
 Uses `managym 0.2.7` viewer-safe decklist hypothesis and hand materialization:
 on closed-decklist games, `_materialize_world` builds a format-legal proposed
 opponent `Deck` from `env.known_decklist(viewer)` + belief samples + pinned
@@ -20,12 +28,10 @@ public zones. Per-action branches reseed live RNG via
 
 from __future__ import annotations
 
-import random
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import managym
 import torch
 from managym.enums import ZoneEnum
 
@@ -49,39 +55,51 @@ from jace.belief import (
     project_belief_overrides,
 )
 from jace.forks._search_select import (
+    ActionFilterKind,
+    SelectiveBackupKind,
+    SplitNode,
     _action_stats,
     _select_action,
     _should_expand_probe,
+    backup_selective_tree,
+    filter_actions,
+)
+from jace.forks._selective_rollout import (
+    SearchBranch,
+    SelectiveBranchInput,
+    SelectiveRolloutSettings,
+    run_flat_rollouts,
+    run_selective_rollouts,
+    spawn_search_branches,
 )
 from jace.forks._worlds import extract_revealed_hand_cards, materialize_world
-from jace.forks.batch import (
-    batched_eval,
-    engine_error_types,
-    hero_win_prob,
-    safe_step,
-    terminal_score,
-)
+from jace.forks.batch import batched_eval
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    import managym
     from torch import Tensor
 
     from jace.policy import ObservationSpec, PolicyScope
 
 __all__ = (
+    "ActionFilterKind",
     "SearchConfig",
     "SearchResult",
+    "SelectiveBackupKind",
+    "SplitNode",
+    "backup_selective_tree",
     "build_belief_from_obs",
     "extract_public_belief_inputs",
     "extract_public_zone_tokens",
     "extract_revealed_hand_cards",
+    "filter_actions",
     "run_local_search",
     "sample_opponent_worlds",
 )
 
 _WORLD_STRIDE = 9973
-_BRANCH_MULT = 1_000_003
 _COLORS = 5
 _TURN_SCALE = 20.0
 _PHASE_SCALE = 10.0
@@ -105,6 +123,14 @@ class SearchConfig:
     probe_worlds: int = 0
     probe_expand_confidence: float = 0.90
     probe_expand_margin: float = 0.0
+    root_filter: ActionFilterKind = "all"
+    root_filter_param: float = 0.5
+    root_max_actions: int | None = None
+    selective_split_plies: int = 0
+    selective_max_leaves: int = 4
+    selective_split_filter: ActionFilterKind = "uniform_scaled"
+    selective_split_param: float = 0.5
+    selective_backup: SelectiveBackupKind = "expectimax"
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,20 +143,6 @@ class SearchResult:
     rollout_horizon: int | None
     elapsed_ms: float
     warnings: tuple[str, ...] = ()
-
-
-@dataclass(slots=True)
-class _SearchBranch:
-    world_idx: int
-    action_idx: int
-    hero_idx: int
-    env: managym.Env
-    obs: managym.Observation | None
-    rng: random.Random
-    done: bool = False
-    failed: bool = False
-    steps: int = 0
-    leaf_value: float | None = None
 
 
 def _add_public_counts(
@@ -373,60 +385,57 @@ def sample_opponent_worlds(
     ]
 
 
-def _safe_restore_reseed(snap: managym.GameSnapshot, *, reseed: int) -> managym.Env | None:
-    try:
-        return snap.restore(managym.RestoreOptions.exact(reseed=reseed))
-    except engine_error_types():
-        return None
+def _validate_search_config(config: SearchConfig) -> None:
+    if config.root_max_actions is not None and config.root_max_actions < 1:
+        msg = f"root_max_actions must be >= 1, got {config.root_max_actions}"
+        raise ValueError(msg)
+    if config.selective_split_plies < 0:
+        msg = f"selective_split_plies must be >= 0, got {config.selective_split_plies}"
+        raise ValueError(msg)
+    if config.selective_max_leaves < 1:
+        msg = f"selective_max_leaves must be >= 1, got {config.selective_max_leaves}"
+        raise ValueError(msg)
 
 
-def _spawn_branches(
-    worlds: Sequence[managym.Env], *, num_actions: int, hero_idx: int, seed: int, world_offset: int = 0
-) -> list[_SearchBranch]:
-    branches: list[_SearchBranch] = []
-    for w_idx, world_env in enumerate(worlds):
-        pseed = seed * _BRANCH_MULT + (world_offset + w_idx) * _WORLD_STRIDE
-        snap = world_env.snapshot()
-        for a_idx in range(num_actions):
-            b_env = _safe_restore_reseed(snap, reseed=pseed)
-            if b_env is not None:
-                nobs, done, failed = safe_step(b_env, a_idx)
-                br = _SearchBranch(
-                    world_offset + w_idx, a_idx, hero_idx, b_env, nobs, random.Random(pseed), done, failed, 1
-                )
-            else:
-                br = _SearchBranch(
-                    world_offset + w_idx,
-                    a_idx,
-                    hero_idx,
-                    world_env,
-                    None,
-                    random.Random(pseed),
-                    done=True,
-                    failed=True,
-                )
-            branches.append(br)
-    return branches
-
-
-def _step_branches(
-    branches: Sequence[_SearchBranch], *, scope: PolicyScope, obs_space: ObservationSpec, config: SearchConfig
+def _evaluate_branches(
+    branches: Sequence[SearchBranch],
+    *,
+    scope: PolicyScope,
+    obs_space: ObservationSpec,
+    config: SearchConfig,
+    per_act: list[list[float]],
 ) -> None:
     limit = config.max_plies if config.horizon_plies is None else min(config.max_plies, config.horizon_plies)
-    for _ in range(limit + 1):
-        active = [b for b in branches if not b.done and b.obs is not None]
-        if not active:
-            break
-        probs_b, vals_b, _ = batched_eval(scope, obs_space=obs_space, observations=[b.obs for b in active if b.obs])
-        for b, probs, val in zip(active, probs_b, vals_b, strict=True):
-            if not probs:
-                b.done, b.failed = True, True
-            elif b.steps >= limit:
-                b.leaf_value = hero_win_prob(b.env, hero_idx=b.hero_idx, active_value=val)
-                b.done = True
-            else:
-                b.obs, b.done, b.failed = safe_step(b.env, b.rng.choices(range(len(probs)), weights=probs, k=1)[0])
-                b.steps += 1
+    if config.selective_split_plies > 0:
+        settings = SelectiveRolloutSettings(
+            limit=limit,
+            split_plies=config.selective_split_plies,
+            max_leaves=config.selective_max_leaves,
+            split_filter=config.selective_split_filter,
+            split_param=config.selective_split_param,
+            backup=config.selective_backup,
+        )
+        inputs = [
+            SelectiveBranchInput(
+                b.world_idx, b.action_idx, b.hero_idx, b.env, b.obs, b.done, b.failed, b.steps, b.leaf_value
+            )
+            for b in branches
+        ]
+        for action_idx, score in run_selective_rollouts(inputs, scope=scope, obs_space=obs_space, settings=settings):
+            if score is not None:
+                per_act[action_idx].append(score)
+        return
+    for action_idx, score in run_flat_rollouts(branches, limit=limit, scope=scope, obs_space=obs_space):
+        per_act[action_idx].append(score)
+
+
+def _summarize_action_stats(
+    per_act: Sequence[Sequence[float]], *, kept_set: frozenset[int]
+) -> tuple[tuple[float, ...], tuple[tuple[float, float], ...]]:
+    # Pruned root actions stay JSON-safe at 0.0 / (0.0, 0.0); `_select_action(..., candidates=kept_actions)`
+    # excludes them so a pruned action can never be chosen even if surviving actions have low win prob.
+    stats = [_action_stats(scores) if idx in kept_set else (0.0, (0.0, 0.0)) for idx, scores in enumerate(per_act)]
+    return tuple(s[0] for s in stats), tuple(s[1] for s in stats)
 
 
 def format_pin_materialization_warnings(unmaterialized_pins: set[str]) -> tuple[str, ...]:
@@ -451,13 +460,28 @@ def run_local_search(
     overrides: BeliefOverride | None = None,
     already_projected: bool = False,
 ) -> SearchResult:
+    _validate_search_config(config)
     t0 = time.perf_counter()
     n_act = len(obs.action_space.actions)
     probs_list, _, _ = batched_eval(scope, obs_space=obs_space, observations=[obs])
     priors = probs_list[0] if probs_list and probs_list[0] else tuple([1.0 / max(1, n_act)] * n_act)
+    kept_actions = (
+        filter_actions(
+            priors,
+            kind=config.root_filter,
+            param=config.root_filter_param,
+            max_actions=config.root_max_actions,
+        )
+        if n_act > 0
+        else ()
+    )
     conf_skip = config.confidence_skip_prob is not None and bool(priors) and max(priors) >= config.confidence_skip_prob
-    if n_act <= 1 or config.worlds <= 0 or conf_skip:
-        best_prior = max(range(n_act), key=lambda i: priors[i]) if n_act > 0 else 0
+    if n_act <= 1 or len(kept_actions) <= 1 or config.worlds <= 0 or conf_skip:
+        best_prior = (
+            kept_actions[0]
+            if len(kept_actions) == 1
+            else (max(range(n_act), key=lambda i: priors[i]) if n_act > 0 else 0)
+        )
         ms = (time.perf_counter() - t0) * 1000.0
         return SearchResult(
             best_prior, (0.5,) * n_act, ((0.0, 1.0),) * n_act, tuple(priors), 0, config.horizon_plies, ms
@@ -466,6 +490,7 @@ def run_local_search(
     known_hand = extract_revealed_hand_cards(obs, hero_seat=hero)
     eff_overrides = _merge_revealed_hand_override(obs, hero_seat=hero, overrides=overrides)
     proj_done, unmaterialized_pins = already_projected and not known_hand, set()
+    kept_set = frozenset(kept_actions)
     per_act: list[list[float]] = [[] for _ in range(n_act)]
 
     def _run_chunk(k: int, offset: int) -> int:
@@ -482,19 +507,22 @@ def run_local_search(
             unmaterialized_pins=unmaterialized_pins,
             world_offset=offset,
         )
-        branches = _spawn_branches(worlds, num_actions=n_act, hero_idx=hero, seed=seed, world_offset=offset)
-        _step_branches(branches, scope=scope, obs_space=obs_space, config=config)
-        for b in branches:
-            if not b.failed:
-                per_act[b.action_idx].append(terminal_score(b.env, hero_idx=hero, leaf_value=b.leaf_value))
+        branches = spawn_search_branches(
+            worlds, action_indices=kept_actions, hero_idx=hero, seed=seed, world_offset=offset
+        )
+        _evaluate_branches(branches, scope=scope, obs_space=obs_space, config=config, per_act=per_act)
         return len(worlds)
 
     first_k = config.probe_worlds if 0 < config.probe_worlds < config.worlds else config.worlds
     total_worlds = _run_chunk(first_k, 0)
-    stats = [_action_stats(s) for s in per_act]
-    vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
+    vals, ci95 = _summarize_action_stats(per_act, kept_set=kept_set)
     chosen = _select_action(
-        vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
+        vals,
+        priors=priors,
+        temperature=config.temperature,
+        seed=seed,
+        prior_alpha=config.prior_alpha,
+        candidates=kept_actions,
     )
     if first_k < config.worlds and _should_expand_probe(
         vals,
@@ -502,12 +530,17 @@ def run_local_search(
         probe_chosen=chosen,
         expand_confidence=config.probe_expand_confidence,
         expand_margin=config.probe_expand_margin,
+        candidates=kept_actions,
     ):
         total_worlds += _run_chunk(config.worlds - first_k, first_k)
-        stats = [_action_stats(s) for s in per_act]
-        vals, ci95 = tuple(s[0] for s in stats), tuple(s[1] for s in stats)
+        vals, ci95 = _summarize_action_stats(per_act, kept_set=kept_set)
         chosen = _select_action(
-            vals, priors=priors, temperature=config.temperature, seed=seed, prior_alpha=config.prior_alpha
+            vals,
+            priors=priors,
+            temperature=config.temperature,
+            seed=seed,
+            prior_alpha=config.prior_alpha,
+            candidates=kept_actions,
         )
     ms = (time.perf_counter() - t0) * 1000.0
     warnings = format_pin_materialization_warnings(unmaterialized_pins)
