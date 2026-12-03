@@ -36,6 +36,12 @@ from jace.collect.decks import elemental_decks, load_human_deck_catalog
 from jace.eval.arena import ArenaMatchRecord, SearchConfigSummary, run_arena_match
 from jace.eval.parallel import PairedDealResult
 from jace.eval.players import PlayerHandle, PlayerSpec, open_player
+from jace.forks._search_select import (
+    ActionFilterKind,
+    SelectiveBackupKind,
+    parse_action_filter,
+    parse_selective_backup,
+)
 from jace.forks.batch import engine_error_types
 from jace.forks.search import (
     SearchConfig,
@@ -231,6 +237,14 @@ def resolve_search_player_spec(
     decks_path: Path | None = None,
     deals: Sequence[Deal] = (),
     device: str = "cpu",
+    root_filter: ActionFilterKind = "all",
+    root_filter_param: float = 0.5,
+    root_max_actions: int | None = None,
+    selective_split_plies: int = 0,
+    selective_max_leaves: int = 4,
+    selective_split_filter: ActionFilterKind = "uniform_scaled",
+    selective_split_param: float = 0.5,
+    selective_backup: SelectiveBackupKind = "expectimax",
 ) -> SearchPlayerSpec:
     if spec in {"heuristic", "random"} or not isinstance(spec, (Path, tuple)):
         msg = f"Search requires a policy checkpoint, not {spec!r}"
@@ -239,7 +253,19 @@ def resolve_search_player_spec(
     prior, net_p, prior_only = _resolve_belief(
         runs_dir, format_id=format_id, belief_id=belief_id, decks_path=decks_path, deals=deals
     )
-    cfg = SearchConfig(worlds=worlds, horizon_plies=horizon_plies, prior_only=prior_only)
+    cfg = SearchConfig(
+        worlds=worlds,
+        horizon_plies=horizon_plies,
+        prior_only=prior_only,
+        root_filter=root_filter,
+        root_filter_param=root_filter_param,
+        root_max_actions=root_max_actions,
+        selective_split_plies=selective_split_plies,
+        selective_max_leaves=selective_max_leaves,
+        selective_split_filter=selective_split_filter,
+        selective_split_param=selective_split_param,
+        selective_backup=selective_backup,
+    )
     return SearchPlayerSpec(ckpt, cfg, prior, net_p, device=device)
 
 
@@ -355,37 +381,34 @@ def run_search_arena_match(
         else (default_p if (default_p := runs_dir / "data" / "decks.pt").exists() else None)
     )
 
+    def _resolve_arena_player(
+        spec: PlayerSpec, summary: SearchConfigSummary | None, *, deal_list: Sequence[Deal]
+    ) -> ArenaPlayerSpec:
+        if summary is None:
+            return spec
+        return resolve_search_player_spec(
+            spec,
+            worlds=summary.worlds,
+            horizon_plies=summary.horizon,
+            belief_id=summary.belief_id,
+            runs_dir=runs_dir,
+            format_id=format_id,
+            decks_path=resolved_decks,
+            deals=deal_list,
+            device=device,
+            root_filter=parse_action_filter(summary.root_filter),
+            root_filter_param=summary.root_filter_param,
+            root_max_actions=summary.root_max_actions,
+            selective_split_plies=summary.selective_split_plies,
+            selective_max_leaves=summary.selective_max_leaves,
+            selective_split_filter=parse_action_filter(summary.selective_split_filter),
+            selective_split_param=summary.selective_split_param,
+            selective_backup=parse_selective_backup(summary.selective_backup),
+        )
+
     def _run_deals(spec_a: PlayerSpec, spec_b: PlayerSpec, deal_list: Sequence[Deal]) -> list[PairedDealResult]:  # noqa: PLR0917 -- matches DealRunner callback signature
-        arena_a: ArenaPlayerSpec = (
-            resolve_search_player_spec(
-                spec_a,
-                worlds=search_config_a.worlds,
-                horizon_plies=search_config_a.horizon,
-                belief_id=search_config_a.belief_id,
-                runs_dir=runs_dir,
-                format_id=format_id,
-                decks_path=resolved_decks,
-                deals=deal_list,
-                device=device,
-            )
-            if search_config_a is not None
-            else spec_a
-        )
-        arena_b: ArenaPlayerSpec = (
-            resolve_search_player_spec(
-                spec_b,
-                worlds=search_config_b.worlds,
-                horizon_plies=search_config_b.horizon,
-                belief_id=search_config_b.belief_id,
-                runs_dir=runs_dir,
-                format_id=format_id,
-                decks_path=resolved_decks,
-                deals=deal_list,
-                device=device,
-            )
-            if search_config_b is not None
-            else spec_b
-        )
+        arena_a = _resolve_arena_player(spec_a, search_config_a, deal_list=deal_list)
+        arena_b = _resolve_arena_player(spec_b, search_config_b, deal_list=deal_list)
         return play_search_deals_parallel(
             arena_a,
             arena_b,
@@ -421,7 +444,22 @@ def _parse_search_configs(args: argparse.Namespace) -> list[SearchConfigSummary 
         return [None]
     belief_id = "prior-only" if args.belief_prior_only else args.belief_id
     worlds_list = [int(part.strip()) for part in str(args.search_worlds).split(",") if part.strip()]
-    return [SearchConfigSummary(worlds=worlds, horizon=args.horizon, belief_id=belief_id) for worlds in worlds_list]
+    return [
+        SearchConfigSummary(
+            worlds=worlds,
+            horizon=args.horizon,
+            belief_id=belief_id,
+            root_filter=args.root_filter,
+            root_filter_param=args.root_filter_param,
+            root_max_actions=args.root_max_actions,
+            selective_split_plies=args.selective_split_plies,
+            selective_max_leaves=args.selective_max_leaves,
+            selective_split_filter=args.selective_split_filter,
+            selective_split_param=args.selective_split_param,
+            selective_backup=args.selective_backup,
+        )
+        for worlds in worlds_list
+    ]
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -442,6 +480,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--no-search", action="store_true")
     p_match.add_argument("--belief-prior-only", action="store_true")
     p_match.add_argument("--device", default="cpu")
+    p_match.add_argument("--root-filter", choices=("all", "uniform_scaled", "min_p", "nucleus"), default="all")
+    p_match.add_argument("--root-filter-param", type=float, default=0.5)
+    p_match.add_argument("--root-max-actions", type=int, default=None)
+    p_match.add_argument("--selective-split-plies", type=int, default=0)
+    p_match.add_argument("--selective-max-leaves", type=int, default=4)
+    p_match.add_argument(
+        "--selective-split-filter",
+        choices=("all", "uniform_scaled", "min_p", "nucleus"),
+        default="uniform_scaled",
+    )
+    p_match.add_argument("--selective-split-param", type=float, default=0.5)
+    p_match.add_argument("--selective-backup", choices=("expectimax", "minimax"), default="expectimax")
     return parser
 
 

@@ -90,6 +90,20 @@ def _req_float(raw: dict[str, object], key: str) -> float:
     return float(val)
 
 
+def _opt_int(raw: dict[str, object], key: str, *, default: int) -> int:
+    val = raw.get(key)
+    if val is None:
+        return default
+    return _req_int(raw, key)
+
+
+def _opt_float(raw: dict[str, object], key: str, *, default: float) -> float:
+    val = raw.get(key)
+    if val is None:
+        return default
+    return _req_float(raw, key)
+
+
 def _decode_search_config(raw: object) -> SearchConfigSummary | None:
     if raw is None:
         return None
@@ -98,10 +112,19 @@ def _decode_search_config(raw: object) -> SearchConfigSummary | None:
         raise TypeError(msg)
     horizon_raw = raw.get("horizon")
     belief_raw = raw.get("belief_id")
+    rmax_raw = raw.get("root_max_actions")
     return SearchConfigSummary(
         worlds=_req_int(raw, "worlds"),
         horizon=_req_int(raw, "horizon") if horizon_raw is not None else None,
         belief_id=str(belief_raw) if belief_raw is not None else None,
+        root_filter=str(raw.get("root_filter", "all")),
+        root_filter_param=_opt_float(raw, "root_filter_param", default=0.5),
+        root_max_actions=_req_int(raw, "root_max_actions") if rmax_raw is not None else None,
+        selective_split_plies=_opt_int(raw, "selective_split_plies", default=0),
+        selective_max_leaves=_opt_int(raw, "selective_max_leaves", default=4),
+        selective_split_filter=str(raw.get("selective_split_filter", "uniform_scaled")),
+        selective_split_param=_opt_float(raw, "selective_split_param", default=0.5),
+        selective_backup=str(raw.get("selective_backup", "expectimax")),
     )
 
 

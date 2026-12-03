@@ -41,6 +41,14 @@ class SearchConfigSummary:
     worlds: int
     horizon: int | None
     belief_id: str | None = None
+    root_filter: str = "all"
+    root_filter_param: float = 0.5
+    root_max_actions: int | None = None
+    selective_split_plies: int = 0
+    selective_max_leaves: int = 4
+    selective_split_filter: str = "uniform_scaled"
+    selective_split_param: float = 0.5
+    selective_backup: str = "expectimax"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,12 +90,28 @@ class BradleyTerryRating:
     vs_anchor_wr: float | None = None
 
 
+def _selective_id_suffix(search: SearchConfigSummary) -> str:
+    parts: list[str] = []
+    if search.root_filter != "all":
+        parts.append(f"rf={search.root_filter}({search.root_filter_param:g})")
+    if search.root_max_actions is not None:
+        parts.append(f"rmax={search.root_max_actions}")
+    if search.selective_split_plies > 0:
+        parts.append(
+            f"s2={search.selective_split_plies}x{search.selective_max_leaves}"
+            f":{search.selective_split_filter}({search.selective_split_param:g})"
+            f":{search.selective_backup}"
+        )
+    return ("," + ",".join(parts)) if parts else ""
+
+
 def player_id_for(model: str, search: SearchConfigSummary | None) -> str:
     if search is None:
         return model
     horizon_part = f"h{search.horizon}" if search.horizon is not None else "full"
     belief_part = f",{search.belief_id}" if search.belief_id else ""
-    return f"{model}[search:w{search.worlds},{horizon_part}{belief_part}]"
+    selective_part = _selective_id_suffix(search)
+    return f"{model}[search:w{search.worlds},{horizon_part}{belief_part}{selective_part}]"
 
 
 def _resolve_anchor(
