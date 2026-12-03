@@ -18,6 +18,7 @@ import managym
 from managym.enums import ActionEnum, ActionSpaceEnum
 from managym.recording import ScalarCapture
 
+from jace.collect.memory import LiveBeliefMemory
 from jace.eval.deals import Deal, PolicyPlayer, wilson_interval
 from jace.policy import ObservationSpec, PolicyNet
 
@@ -220,6 +221,7 @@ def _play_audited_leg(
     games_path: Path | None,
     max_actions: int,
 ) -> int | None:
+    player.reset_episode()
     setup = deal.game_setup(swapped=False)
     use_memory = player.needs_decision_memory
     env = managym.Env(seed=deal.seed, skip_trivial=True, decision_memory=use_memory)
@@ -277,6 +279,7 @@ def run_forensics(
     deterministic: bool = False,
     games_path: Path | None = None,
     max_actions: int = 1200,
+    memory_provider: LiveBeliefMemory | None = None,
 ) -> ForensicsReport:
     """Audit `agent` across mirrored games against `managym.Heuristic`.
 
@@ -290,7 +293,9 @@ def run_forensics(
     losses = 0
     draws = 0
 
-    with PolicyPlayer(agent, obs_space, seed=seed, deterministic=deterministic) as player:
+    with PolicyPlayer(
+        agent, obs_space, seed=seed, deterministic=deterministic, memory_provider=memory_provider
+    ) as player:
         for deal in deals:
             for leg in (0, 1):
                 winner = _play_audited_leg(

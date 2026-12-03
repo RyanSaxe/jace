@@ -36,6 +36,7 @@ from jace.belief.history import (
 from jace.belief.model import (
     GAMEPLAY_SIGNAL_DIM,
     BeliefNet,
+    BeliefStepOutputs,
     belief_loss,
     evaluate_belief_log_loss,
     infer_belief_state,
@@ -52,7 +53,7 @@ from jace.belief.prior import (
     load_format_prior,
     save_format_prior,
 )
-from jace.belief.recurrent import RecurrentHistoryEncoder
+from jace.belief.recurrent import RecurrentHistoryEncoder, compute_expected_hand_vec
 from jace.belief.types import BeliefOverride, BeliefState, FormatPrior, HistoryMode, PriorBackendName
 
 __all__ = (
@@ -75,6 +76,7 @@ __all__ = (
     "BeliefNet",
     "BeliefOverride",
     "BeliefState",
+    "BeliefStepOutputs",
     "CardSetEncoder",
     "CardTable",
     "CardVectors",
@@ -91,6 +93,7 @@ __all__ = (
     "SetTransformerPrior",
     "age_encoding",
     "belief_loss",
+    "compute_expected_hand_vec",
     "evaluate_belief_log_loss",
     "evaluate_opening_hand_vs_deck_scorer",
     "fit_format_prior",

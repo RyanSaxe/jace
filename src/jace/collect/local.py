@@ -35,8 +35,10 @@ from jace.rl.rollout import (
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Callable
     from pathlib import Path
 
+    from jace.collect.memory import LiveBeliefMemory
     from jace.policy import ObservationSpec, PolicyNet
 
 __all__ = (
@@ -52,6 +54,11 @@ def add_full_data_rl_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--hidden-dim", type=int, default=160)
     parser.add_argument("--attention-layers", type=int, default=2)
     parser.add_argument("--backbone", choices=("legacy", "modern"), default="legacy")
+    parser.add_argument(
+        "--memory-mode",
+        choices=("none", "gru_film", "expected_hand", "both"),
+        default="none",
+    )
     parser.add_argument("--stream-norm", action="store_true", default=False)
     parser.add_argument("--no-stream-norm", dest="stream_norm", action="store_false")
     parser.add_argument("--focus-film", action="store_true", default=False)
@@ -125,6 +132,8 @@ class LocalShardedCollector:
         catalog: HumanDeckCatalog,
         obs_space: ObservationSpec,
         template_agent: PolicyNet,
+        memory_provider: LiveBeliefMemory | None = None,
+        sync_memory: Callable[[LiveBeliefMemory], None] | None = None,
     ) -> None:
         self._cfg = cfg
         self._catalog = catalog
@@ -136,6 +145,8 @@ class LocalShardedCollector:
             if not cfg.curriculum_pools and cfg.card_pool_size is not None
             else None
         )
+        self._memory_provider = memory_provider
+        self._sync_memory = sync_memory
         self._opponent = copy.deepcopy(template_agent).to(self._device).eval() if cfg.enable_snapshots else None
         self._deck_source = self._build_deck_source(cfg.start_update)
         self._collector: RolloutCollector | None = self._open_self_collector(cfg.start_update)
@@ -207,6 +218,7 @@ class LocalShardedCollector:
             cfg=snap_cfg,
             steps_per_env=self._cfg.steps_per_env,
             rng=self._rng,
+            memory_provider=self._memory_provider,
         )
 
     def collect(
@@ -219,6 +231,8 @@ class LocalShardedCollector:
         if self._closed or self._collector is None:
             msg = "LocalShardedCollector is closed"
             raise RuntimeError(msg)
+        if self._memory_provider is not None and self._sync_memory is not None:
+            self._sync_memory(self._memory_provider)
         if self._needs_refresh(update_idx):
             self._collector.close()
             self._deck_source = self._build_deck_source(update_idx)
@@ -226,7 +240,11 @@ class LocalShardedCollector:
         agent.to(self._device).eval()
         if opponent_entry is not None:
             return self._collect_snapshot(agent, entry=opponent_entry, update_idx=update_idx)
-        return self._collector.collect(agent, steps_per_env=self._cfg.steps_per_env)
+        return self._collector.collect(
+            agent,
+            steps_per_env=self._cfg.steps_per_env,
+            memory_provider=self._memory_provider,
+        )
 
     def close(self) -> None:
         if self._closed:

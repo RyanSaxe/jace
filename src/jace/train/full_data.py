@@ -82,6 +82,7 @@ from jace.train._full_data_cli import (
     execute_preflight,
     parse_full_data_args,
     resolve_live_tokens,
+    resolve_memory_dims,
     resolve_precision,
 )
 from jace.train.belief_stream import (
@@ -92,6 +93,7 @@ from jace.train.belief_stream import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from jace.collect.memory import LiveBeliefMemory
     from jace.eval.cross_set import CrossSetEvalResult
     from jace.rl import PrecisionKind
     from jace.rl.loop import CollectFn, UpdateCallback
@@ -174,6 +176,9 @@ def _run_cross_set_eval(
             target_ckpt = ckpt_path
         else:
             tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="jace-cross-set-eval-")))
+            belief_dir = layout.root / "belief"
+            if cfg.memory_mode != "none" and belief_dir.is_dir():
+                (tmp_dir / "belief").symlink_to(belief_dir.resolve())
             target_ckpt = tmp_dir / f"iter-{iteration:04d}.safetensors"
             eval_agent = _snapshot_eval_agent(agent, ema_weights=ema_weights)
             save_policy(eval_agent, obs_space, path=target_ckpt, extra={"iteration": iteration, "ema": cfg.ema})
@@ -225,7 +230,14 @@ def _evaluate_full_data(
     snapshot_pool: SnapshotPool | None,
     ema_weights: EmaWeights | None,
     record_games: bool,
+    belief_trainer: BeliefStreamTrainer | None = None,
+    baseline_memory: LiveBeliefMemory | None = None,
+    eval_memory: LiveBeliefMemory | None = None,
 ) -> dict[str, object]:
+    if belief_trainer is not None and cfg.memory_mode != "none":
+        belief_trainer.save_checkpoints()
+        if eval_memory is not None:
+            belief_trainer.sync_memory_provider(eval_memory)
     eval_agent = _snapshot_eval_agent(agent, ema_weights=ema_weights)
     ckpt_path, _ = save_policy_checkpoint(
         eval_agent,
@@ -255,8 +267,17 @@ def _evaluate_full_data(
         seed=cfg.seed + iteration,
         deterministic=False,
         games_path=games_path,
+        memory_provider=eval_memory,
     )
-    diff = diff_checkpoints(baseline, eval_agent, obs_space=obs_space, probes=probes, top_k=8)
+    diff = diff_checkpoints(
+        baseline,
+        eval_agent,
+        obs_space=obs_space,
+        probes=probes,
+        top_k=8,
+        before_memory=baseline_memory,
+        after_memory=eval_memory,
+    )
     payload: dict[str, object] = {
         "iteration": iteration,
         **opp_payload,
@@ -267,8 +288,14 @@ def _evaluate_full_data(
     live_metrics: dict[str, object] = {}
     ensemble_metrics: dict[str, object] = {}
     if ema_weights is not None:
+        belief_dir = layout.root / "belief" if cfg.memory_mode != "none" else None
         live_det = evaluate_agent_parallel(
-            agent, obs_space=obs_space, deals=held_out_deals, num_workers=cfg.eval_workers, seed=eval_seed
+            agent,
+            obs_space=obs_space,
+            deals=held_out_deals,
+            num_workers=cfg.eval_workers,
+            seed=eval_seed,
+            belief_dir=belief_dir,
         )
         ensemble_det = evaluate_ensemble_parallel(
             (agent, eval_agent),
@@ -276,6 +303,7 @@ def _evaluate_full_data(
             deals=held_out_deals,
             num_workers=cfg.eval_workers,
             seed=eval_seed,
+            belief_dir=belief_dir,
         )
         payload["live_held_out_det"] = asdict(live_det)
         payload["ensemble_held_out_det"] = asdict(ensemble_det)
@@ -347,7 +375,15 @@ def _init_training_state(
         )
         return done + 1
     if cfg.init_checkpoint is not None:
-        agent.load_state_dict(load_policy(cfg.init_checkpoint)[0].state_dict())
+        loaded, _ = load_policy(cfg.init_checkpoint)
+        if loaded.policy_spec.memory_mode == "none" and agent.policy_spec.memory_mode != "none":
+            missing, unexpected = agent.load_state_dict(loaded.state_dict(), strict=False)
+            non_mem = [k for k in missing if not k.startswith(("memory_film.", "expected_hand_film."))]
+            if unexpected or non_mem:
+                msg = f"incompatible init checkpoint {cfg.init_checkpoint}: missing={non_mem}, unexpected={unexpected}"
+                raise RuntimeError(msg)
+        else:
+            agent.load_state_dict(loaded.state_dict())
         if ema_weights is not None:
             ema_weights.sync_from(agent)
     return 1
@@ -370,8 +406,16 @@ def _open_collector_for_session(
     curriculum_pools: tuple[tuple[int, int, frozenset[str]], ...],
     start_update: int,
     record_fraction: float,
+    belief_trainer: BeliefStreamTrainer | None = None,
 ) -> CollectFn:
+    memory_dim, expected_hand_dim = resolve_memory_dims(cfg)
     if cfg.collect_workers > 0:
+        belief_dir = layout.root / "belief" if cfg.memory_mode != "none" else None
+        get_belief_state = (
+            belief_trainer.frozen_belief_state_dict
+            if belief_trainer is not None and cfg.memory_mode != "none"
+            else None
+        )
         return stack.enter_context(
             MultiProcessCollector(
                 WorkerPoolConfig(
@@ -383,6 +427,10 @@ def _open_collector_for_session(
                     backbone=cfg.backbone,
                     stream_norm=cfg.stream_norm,
                     focus_film=cfg.focus_film,
+                    memory_mode=cfg.memory_mode,
+                    memory_dim=memory_dim,
+                    expected_hand_dim=expected_hand_dim,
+                    belief_dir=belief_dir,
                     seed=cfg.seed,
                     games_path=layout.train_games_path(),
                     record_fraction=record_fraction,
@@ -394,9 +442,18 @@ def _open_collector_for_session(
                     curriculum_pools=curriculum_pools,
                     curriculum_blend_updates=cfg.curriculum_blend_updates,
                     start_update=start_update,
-                )
+                ),
+                get_belief_state=get_belief_state,
             )
         ).collect
+    collect_memory = (
+        belief_trainer.build_memory_provider(memory_mode=cfg.memory_mode, device=cfg.collect_device)
+        if belief_trainer is not None and cfg.memory_mode != "none"
+        else None
+    )
+    sync_memory = (
+        belief_trainer.sync_memory_provider if belief_trainer is not None and cfg.memory_mode != "none" else None
+    )
     return stack.enter_context(
         LocalShardedCollector(
             LocalCollectorConfig(
@@ -419,6 +476,8 @@ def _open_collector_for_session(
             catalog=catalog,
             obs_space=obs_space,
             template_agent=agent,
+            memory_provider=collect_memory,
+            sync_memory=sync_memory,
         )
     ).collect
 
@@ -508,12 +567,16 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
     learn_precision = resolve_precision(cfg.precision, device=cfg.learn_device)
     collect_precision = resolve_precision(cfg.precision, device=cfg.collect_device)
     use_live_tokens = resolve_live_tokens(live_tokens=cfg.live_tokens, device=cfg.learn_device)
+    memory_dim, expected_hand_dim = resolve_memory_dims(cfg)
     agent, obs_space = build_agent(
         hidden_dim=cfg.hidden_dim,
         attention_layers=cfg.attention_layers,
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         backbone=cfg.backbone,
+        memory_mode=cfg.memory_mode,
+        memory_dim=memory_dim,
+        expected_hand_dim=expected_hand_dim,
         bucketed_shapes=True,
         live_tokens=use_live_tokens,
     )
@@ -549,6 +612,23 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
     probes = capture_probes(forensics_deals, max_probes=cfg.probe_count)
     records: list[StepRecord] = []
 
+    belief_trainer = open_belief_stream_trainer(
+        cfg.belief_stream,
+        catalog=catalog,
+        obs_space=obs_space,
+        agent=agent,
+        layout=layout,
+        device=cfg.learn_device,
+        seed=cfg.seed,
+        resume=cfg.resume,
+    )
+    baseline_memory: LiveBeliefMemory | None = None
+    eval_memory: LiveBeliefMemory | None = None
+    if belief_trainer is not None and cfg.memory_mode != "none":
+        belief_trainer.save_checkpoints()
+        baseline_memory = belief_trainer.build_memory_provider(memory_mode=cfg.memory_mode, device="cpu")
+        eval_memory = belief_trainer.build_memory_provider(memory_mode=cfg.memory_mode, device="cpu")
+
     run_eval = partial(
         _evaluate_full_data,
         agent,
@@ -562,6 +642,9 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
         optimizer=optimizer,
         snapshot_pool=pool,
         ema_weights=ema_weights,
+        belief_trainer=belief_trainer,
+        baseline_memory=baseline_memory,
+        eval_memory=eval_memory,
     )
     run_cross_set_eval = partial(
         _run_cross_set_eval,
@@ -574,16 +657,6 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
     if start_update == 1:
         run_eval(iteration=0, record_games=False)
 
-    belief_trainer = open_belief_stream_trainer(
-        cfg.belief_stream,
-        catalog=catalog,
-        obs_space=obs_space,
-        agent=agent,
-        layout=layout,
-        device=cfg.learn_device,
-        seed=cfg.seed,
-        resume=cfg.resume,
-    )
     effective_record_fraction = max(cfg.record_train_fraction, 0.25 if belief_trainer is not None else 0.0)
 
     on_update = _make_update_callback(
@@ -641,6 +714,7 @@ def _run_training_session(cfg: FullDataConfig) -> TrainingSession:
             curriculum_pools=curriculum_pools,
             start_update=start_update,
             record_fraction=effective_record_fraction,
+            belief_trainer=belief_trainer,
         )
         fork_prepare_aux = open_batched_fork_hook(
             stack,

@@ -1,8 +1,9 @@
 """Configuration, CLI parsing, and preflight smoke-gate helpers for `jace.train.full_data`.
 
-Owns `FullDataConfig`, `PreflightReport`, precision/live-token resolution, CLI argument
-parsing, and the 2-update preflight validation gate (VRAM headroom, numerical finiteness,
-gradient/KL checks, and weight-snapshot + resume-state reload round-trips).
+Owns `FullDataConfig`, `PreflightReport`, precision/live-token/memory-dimension
+resolution, CLI argument parsing, and the 2-update preflight validation gate
+(VRAM headroom, numerical finiteness, gradient/KL checks, and weight-snapshot +
+resume-state reload round-trips).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import torch
 
 from jace.collect.agent import build_agent
 from jace.collect.local import add_full_data_rl_args
+from jace.collect.memory import CARD_PROGRAM_EMBED_DIM
 from jace.eval.players import parse_opponent_specs
 from jace.forks.audit import BatchedForkSpec, add_fork_cli_args
 from jace.modules import default_device_name
@@ -36,7 +38,7 @@ from jace.train.belief_stream import BeliefStreamSpec, add_belief_stream_cli_arg
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from jace.policy import BackboneKind, PolicyNet
+    from jace.policy import BackboneKind, MemoryMode, PolicyNet
 
 __all__ = (
     "FullDataConfig",
@@ -47,6 +49,7 @@ __all__ = (
     "execute_preflight",
     "parse_full_data_args",
     "resolve_live_tokens",
+    "resolve_memory_dims",
     "resolve_precision",
 )
 
@@ -70,6 +73,12 @@ def resolve_live_tokens(*, live_tokens: bool | None, device: str) -> bool:
     return live_tokens
 
 
+def resolve_memory_dims(cfg: FullDataConfig) -> tuple[int, int]:
+    memory_dim = cfg.belief_stream.hidden_dim if cfg.memory_mode in ("gru_film", "both") else 0
+    expected_hand_dim = CARD_PROGRAM_EMBED_DIM if cfg.memory_mode in ("expected_hand", "both") else 0
+    return memory_dim, expected_hand_dim
+
+
 @dataclass(frozen=True, slots=True)
 class FullDataConfig:
     runs_dir: Path
@@ -86,6 +95,7 @@ class FullDataConfig:
     hidden_dim: int = 160
     attention_layers: int = 2
     backbone: BackboneKind = "legacy"
+    memory_mode: MemoryMode = "none"
     stream_norm: bool = False
     focus_film: bool = False
     live_tokens: bool | None = None
@@ -140,6 +150,23 @@ class FullDataConfig:
     fork: BatchedForkSpec = field(default_factory=BatchedForkSpec)
     belief_stream: BeliefStreamSpec = field(default_factory=BeliefStreamSpec)
     seed: int = 1
+
+    def __post_init__(self) -> None:
+        if self.memory_mode not in ("none", "gru_film", "expected_hand", "both"):
+            msg = (
+                f"unsupported memory_mode {self.memory_mode!r}; expected 'none', 'gru_film', 'expected_hand', or 'both'"
+            )
+            raise ValueError(msg)
+        if self.memory_mode != "none":
+            if not self.belief_stream.enabled:
+                msg = f"--memory-mode {self.memory_mode!r} requires --belief-stream"
+                raise ValueError(msg)
+            if self.belief_stream.encoder_kind != "gru":
+                msg = (
+                    f"--memory-mode {self.memory_mode!r} requires --belief-encoder gru, "
+                    f"got {self.belief_stream.encoder_kind!r}"
+                )
+                raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,12 +240,16 @@ def _verify_snapshot_reload(
 
 def _verify_checkpoint_roundtrip(session: TrainingSession, *, cfg: FullDataConfig, iteration: int) -> bool:
     use_live_tokens = resolve_live_tokens(live_tokens=cfg.live_tokens, device=cfg.learn_device)
+    memory_dim, expected_hand_dim = resolve_memory_dims(cfg)
     fresh_agent, _ = build_agent(
         hidden_dim=cfg.hidden_dim,
         attention_layers=cfg.attention_layers,
         stream_norm=cfg.stream_norm,
         focus_film=cfg.focus_film,
         backbone=cfg.backbone,
+        memory_mode=cfg.memory_mode,
+        memory_dim=memory_dim,
+        expected_hand_dim=expected_hand_dim,
         bucketed_shapes=True,
         live_tokens=use_live_tokens,
     )

@@ -22,6 +22,7 @@ from managym.disclosure import DecklistDisclosure
 from managym.recording import ScalarCapture
 
 from jace.collect.decks import HumanDeckCatalog, elemental_decks, sample_human_decks
+from jace.collect.memory import LiveBeliefMemory
 from jace.policy import ObservationSpec, PolicyNet, PolicyScope, encode_observations, evaluate_observation
 
 __all__ = (
@@ -130,11 +131,14 @@ class PolicyPlayer:
         *,
         seed: int = 0,
         deterministic: bool = False,
+        memory_provider: LiveBeliefMemory | None = None,
     ) -> None:
         self._agent = agent
         self._obs_space = obs_space
         self._rng = random.Random(seed)
         self._deterministic = deterministic
+        self._memory_provider = memory_provider
+        self._last_memory: tuple[int, torch.Tensor | None, torch.Tensor | None] | None = None
         self._scope: PolicyScope | None = None
 
     def __enter__(self) -> Self:
@@ -152,11 +156,35 @@ class PolicyPlayer:
     def needs_decision_memory(self) -> bool:
         return self._obs_space.max_decision_records > 0
 
+    def reset_episode(self) -> None:
+        self._last_memory = None
+        if self._memory_provider is not None:
+            self._memory_provider.reset()
+
+    def _memory_for_obs(
+        self, obs: managym.Observation, *, device: torch.device
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if self._memory_provider is None:
+            return None, None
+        obs_key = id(obs)
+        if self._last_memory is not None and self._last_memory[0] == obs_key:
+            return self._last_memory[1], self._last_memory[2]
+        h_t, eh_t = self._memory_provider.step_observation(obs, device=device)
+        self._last_memory = (obs_key, h_t, eh_t)
+        return h_t, eh_t
+
     def evaluate(self, obs: managym.Observation) -> tuple[int, tuple[float, ...], float]:
         if self._scope is None:
             msg = "PolicyPlayer must be entered as a context manager before evaluation"
             raise RuntimeError(msg)
-        probs, value = evaluate_observation(self._scope, obs, obs_spec=self._obs_space)
+        h_t, eh_t = self._memory_for_obs(obs, device=self._scope.device)
+        probs, value = evaluate_observation(
+            self._scope,
+            obs,
+            obs_spec=self._obs_space,
+            belief_hidden=h_t,
+            expected_hand_vec=eh_t,
+        )
         if self._deterministic:
             action = max(range(len(probs)), key=probs.__getitem__)
         else:
@@ -170,8 +198,11 @@ class PolicyPlayer:
         count = len(obs.action_space.actions)
         space = replace(self._obs_space, max_actions=count) if count > self._obs_space.max_actions else self._obs_space
         batch = encode_observations([obs], space)
+        h_t, eh_t = self._memory_for_obs(obs, device=self._scope.device)
         with torch.no_grad():
-            _, value_out = self._scope.net.forward_distribution(self._scope.prepare(batch))
+            _, value_out = self._scope.net.forward_distribution(
+                self._scope.prepare(batch, belief_hidden=h_t, expected_hand_vec=eh_t)
+            )
         if value_out.shape[-1] != _WDL_CLASSES:
             return None
         row = torch.softmax(value_out, dim=-1)[0].cpu().tolist()
@@ -220,6 +251,10 @@ class EnsemblePolicyPlayer:
     @property
     def needs_decision_memory(self) -> bool:
         return any(player.needs_decision_memory for player in self._players)
+
+    def reset_episode(self) -> None:
+        for player in self._players:
+            player.reset_episode()
 
     def evaluate(self, obs: managym.Observation) -> tuple[int, tuple[float, ...], float]:
         if self._stack is None:
@@ -351,6 +386,12 @@ def _choose_action(player: Playable, obs: managym.Observation, *, env: managym.E
     return int(player(obs))
 
 
+def _reset_player_episode(player: Playable) -> None:
+    reset = getattr(player, "reset_episode", None)
+    if callable(reset):
+        reset()
+
+
 def _play_leg(
     deal: Deal,
     *,
@@ -360,6 +401,8 @@ def _play_leg(
     player_names: tuple[str, str],
     max_actions: int,
 ) -> tuple[int | None, int, int]:
+    _reset_player_episode(seat0)
+    _reset_player_episode(seat1)
     setup = deal.game_setup(swapped=False)
     use_memory = bool(getattr(seat0, "needs_decision_memory", False) or getattr(seat1, "needs_decision_memory", False))
     env = managym.Env(seed=deal.seed, skip_trivial=True, decision_memory=use_memory)

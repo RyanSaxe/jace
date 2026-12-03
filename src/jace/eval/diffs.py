@@ -11,8 +11,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import managym
+import torch
 from managym.enums import ActionEnum, ActionSpaceEnum
 
+from jace.collect.memory import LiveBeliefMemory
 from jace.eval.deals import Deal, PolicyPlayer
 from jace.policy import ObservationSpec, PolicyNet
 
@@ -104,12 +106,31 @@ def _action_label(action: managym.Action) -> str:
     return kind
 
 
-def _replay_probe(probe: ProbeState, *, decision_memory: bool = False) -> managym.Observation:
+def _replay_probe_trajectory(
+    probe: ProbeState, *, decision_memory: bool = False
+) -> tuple[list[managym.Observation], managym.Observation]:
     env = managym.Env(seed=probe.deal.seed, skip_trivial=True, decision_memory=decision_memory)
     obs, _ = env.reset(probe.deal.game_setup(swapped=False))
+    prefix_obs: list[managym.Observation] = []
     for action in probe.prefix_actions:
+        prefix_obs.append(obs)
         obs, _, _, _, _ = env.step(action)
-    return obs
+    return prefix_obs, obs
+
+
+def _warm_probe_memory(
+    memory: LiveBeliefMemory | None,
+    prefix_obs: Sequence[managym.Observation],
+    *,
+    target_seat: int,
+    device: torch.device,
+) -> None:
+    if memory is None:
+        return
+    memory.reset()
+    for step_obs in prefix_obs:
+        if int(step_obs.agent.player_index) == target_seat:
+            memory.step_observation(step_obs, device=device)
 
 
 def capture_probes(
@@ -191,6 +212,8 @@ def diff_checkpoints(
     obs_space: ObservationSpec,
     probes: Sequence[ProbeState],
     top_k: int = 10,
+    before_memory: LiveBeliefMemory | None = None,
+    after_memory: LiveBeliefMemory | None = None,
 ) -> DiffSummary:
     """Compare two `PolicyNet` checkpoints on the exact same bank of probe states.
 
@@ -201,11 +224,14 @@ def diff_checkpoints(
     shifts: list[DecisionShift] = []
     use_memory = obs_space.max_decision_records > 0
     with (
-        PolicyPlayer(before, obs_space, deterministic=True) as player_before,
-        PolicyPlayer(after, obs_space, deterministic=True) as player_after,
+        PolicyPlayer(before, obs_space, deterministic=True, memory_provider=before_memory) as player_before,
+        PolicyPlayer(after, obs_space, deterministic=True, memory_provider=after_memory) as player_after,
     ):
         for index, probe in enumerate(probes):
-            obs = _replay_probe(probe, decision_memory=use_memory)
+            prefix_obs, obs = _replay_probe_trajectory(probe, decision_memory=use_memory)
+            target_seat = int(obs.agent.player_index)
+            _warm_probe_memory(before_memory, prefix_obs, target_seat=target_seat, device=before.device)
+            _warm_probe_memory(after_memory, prefix_obs, target_seat=target_seat, device=after.device)
             _, before_probs, before_val = player_before.evaluate(obs)
             _, after_probs, after_val = player_after.evaluate(obs)
             shifts.append(

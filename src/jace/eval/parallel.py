@@ -392,6 +392,11 @@ def play_adaptive_parallel(
     return evaluate_adaptive(_run_chunk, config=config)
 
 
+def _link_belief_dir(tmp_root: Path, belief_dir: Path | None) -> None:
+    if belief_dir is not None and belief_dir.is_dir():
+        (tmp_root / "belief").symlink_to(belief_dir.resolve())
+
+
 def evaluate_agent_parallel(
     agent: PolicyNet,
     *,
@@ -401,10 +406,13 @@ def evaluate_agent_parallel(
     num_workers: int = 8,
     seed: int = 0,
     deterministic: bool = True,
+    belief_dir: Path | None = None,
 ) -> PairedMatchScore:
     cpu_copy = copy.deepcopy(agent).to("cpu").eval()
     with tempfile.TemporaryDirectory(prefix="jace-live-eval-") as tmp_dir:
-        ckpt_path = Path(tmp_dir) / "live.safetensors"
+        tmp_root = Path(tmp_dir)
+        _link_belief_dir(tmp_root, belief_dir)
+        ckpt_path = tmp_root / "live.safetensors"
         save_policy(cpu_copy, obs_space, path=ckpt_path)
         return summarize_paired_deals(
             play_deals_parallel(
@@ -427,12 +435,14 @@ def evaluate_ensemble_parallel(
     num_workers: int = 8,
     seed: int = 0,
     deterministic: bool = True,
+    belief_dir: Path | None = None,
 ) -> PairedMatchScore:
     if not agents:
         msg = "evaluate_ensemble_parallel requires at least one agent"
         raise ValueError(msg)
     with tempfile.TemporaryDirectory(prefix="jace-ensemble-eval-") as tmp_dir:
         tmp_root = Path(tmp_dir)
+        _link_belief_dir(tmp_root, belief_dir)
         paths: list[Path] = []
         for idx, agent in enumerate(agents):
             ckpt_path = tmp_root / f"member-{idx}.safetensors"
