@@ -170,6 +170,8 @@ class UpdateConfig:
     reference: Literal["uniform", "action_type_uniform"] = "action_type_uniform"
     device: str = "cpu"
     precision: PrecisionKind = "float32"
+    critic_epochs: int = 0
+    ppg_kl_coef: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +187,9 @@ class UpdateStats:
     clip_fraction: float
     grad_norm: float
     mean_advantage_abs: float
+    z_loss: float = 0.0
+    critic_value_loss: float = 0.0
+    critic_kl: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

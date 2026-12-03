@@ -138,7 +138,7 @@ def save_policy_checkpoint(
     spec = {
         "provider": "jace",
         "artifact": str(checkpoint_path.resolve()),
-        "config": {"deterministic": deterministic},
+        "config": {"deterministic": deterministic, "backbone": agent.policy_spec.backbone},
     }
     spec_path.write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n")
     return checkpoint_path, spec_path
@@ -167,12 +167,16 @@ def append_train_metric(layout: RunLayout, record: StepRecord) -> None:
         "magnet_kl": round(stats.magnet_kl, 5),
         "entropy": round(stats.entropy, 5),
         "clip_fraction": round(stats.clip_fraction, 5),
+        "z_loss": round(stats.z_loss, 5),
         "grad_norm": round(stats.grad_norm, 4),
         "mean_advantage_abs": round(stats.mean_advantage_abs, 5),
         "collect_s": round(record.collect_s, 3),
         "learn_s": round(record.learn_s, 3),
         "tps": round(stats.rows / max(record.collect_s + record.learn_s, 1e-6), 1),
     }
+    if stats.critic_value_loss > 0.0 or stats.critic_kl > 0.0:
+        row["critic_value_loss"] = round(stats.critic_value_loss, 5)
+        row["critic_kl"] = round(stats.critic_kl, 5)
     if record.grad_cosine is not None:
         row["grad_cosine"] = round(record.grad_cosine, 5)
     if record.snapshot_win_rate is not None:

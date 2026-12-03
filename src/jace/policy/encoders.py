@@ -134,7 +134,7 @@ class KnowledgeEncoder(nn.Module):
             remaining = steps[start + chunk] if start + chunk < len(steps) else 0
             finished.append(state[remaining:])
         encoded = torch.cat(finished[::-1], dim=0)[programs.schedule.restore]
-        return table.index_copy(0, programs.rows, encoded)
+        return table.index_copy(0, programs.rows, encoded.to(dtype=table.dtype))
 
     @staticmethod
     def lookup(definitions: Tensor, rows: Tensor) -> Tensor:

@@ -27,7 +27,7 @@ from jace.policy import (
 from jace.rl.credit import CreditFn, Trajectory, standardize_advantages
 from jace.rl.diagnostics import GradientAgreementTracker, snapshot_win_rate
 from jace.rl.ema import EmaWeights, resolve_ema_weights
-from jace.rl.losses import LossFn, PolicyBatch
+from jace.rl.losses import LossFn, PolicyBatch, policy_log_probs, ppg_auxiliary_loss
 from jace.rl.pool import (
     PrecisionKind,
     SnapshotEntry,
@@ -71,7 +71,16 @@ __all__ = (
 )
 
 _SCALAR_TARGET_NDIM = 2
-_METRIC_KEYS = ("policy_loss", "value_loss", "collection_kl", "magnet_kl", "entropy", "clip_fraction", "grad_norm")
+_METRIC_KEYS = (
+    "policy_loss",
+    "value_loss",
+    "collection_kl",
+    "magnet_kl",
+    "entropy",
+    "clip_fraction",
+    "grad_norm",
+    "z_loss",
+)
 
 type UpdateCallback = Callable[[StepRecord], None]
 type LossScheduleFn = Callable[[int], tuple[float, float, LossFn]]
@@ -149,8 +158,135 @@ def _minibatch_step(
         "magnet_kl": breakdown.magnet_kl,
         "entropy": breakdown.entropy,
         "clip_fraction": breakdown.clip_fraction,
+        "z_loss": breakdown.z_loss,
     }
     return metrics, grad_norm
+
+
+@torch.no_grad()
+def _cache_old_policy_logs(
+    agent: PolicyNet,
+    *,
+    batch: RolloutBatch,
+    indexes: np.ndarray,
+    minibatch_size: int,
+    device: torch.device,
+    precision: PrecisionKind,
+) -> torch.Tensor:
+    total_rows = int(batch.actions.size)
+    max_width = max(int(batch.action_counts.max()), 1)
+    cached = torch.full((total_rows, max_width), -torch.inf, dtype=torch.float32)
+    agent.eval()
+    agent.cache_programs()
+    try:
+        for start in range(0, len(indexes), minibatch_size):
+            idx = indexes[start : start + minibatch_size]
+            mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
+            obs_t = move_to_device(agent.prepare(mb_obs, inference=True, include_programs=False), device)
+            with _forward_autocast(precision, device):
+                logits, _ = agent.forward_distribution(obs_t)
+            logs = policy_log_probs(logits.float(), obs_t.legal.bool()).cpu()
+            keep_w = min(int(logs.shape[-1]), max_width)
+            cached[idx, :keep_w] = logs[:, :keep_w]
+    finally:
+        agent.clear_cache()
+    return cached
+
+
+def _slice_old_logs(cached: torch.Tensor, idx: np.ndarray, *, width: int, device: torch.device) -> torch.Tensor:
+    base = cached[idx]
+    if width <= base.shape[-1]:
+        return base[:, :width].to(device)
+    padded = torch.full((base.shape[0], width), -torch.inf, dtype=torch.float32, device=device)
+    padded[:, : base.shape[-1]] = base.to(device)
+    return padded
+
+
+def _critic_minibatch_step(
+    agent: PolicyNet,
+    optimizer: Optimizer,
+    *,
+    logits: torch.Tensor,
+    value_output: torch.Tensor,
+    old_logs: torch.Tensor,
+    value_targets: torch.Tensor,
+    legal_mask: torch.Tensor,
+    kl_coef: float,
+    max_grad_norm: float,
+    catalog_pair: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[float, float]:
+    total, val_loss, kl_loss = ppg_auxiliary_loss(
+        logits,
+        value_output,
+        old_logs=old_logs,
+        value_targets=value_targets,
+        legal_mask=legal_mask,
+        kl_coef=kl_coef,
+    )
+    catalog_pair[0].grad = None
+    optimizer.zero_grad(set_to_none=True)
+    total.backward()
+    if catalog_pair[0].grad is not None:
+        catalog_pair[1].add_(catalog_pair[0].grad)
+    torch.nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)
+    optimizer.step()
+    return val_loss, kl_loss
+
+
+def _run_critic_phase(
+    agent: PolicyNet,
+    optimizer: Optimizer,
+    *,
+    batch: RolloutBatch,
+    value_targets: torch.Tensor,
+    all_row_sizes: np.ndarray,
+    config: UpdateConfig,
+    device: torch.device,
+    rng: np.random.Generator,
+) -> tuple[float, float]:
+    if config.critic_epochs <= 0:
+        return 0.0, 0.0
+    indexes = np.arange(int(batch.actions.size), dtype=np.int64)
+    cached_old_logs = _cache_old_policy_logs(
+        agent,
+        batch=batch,
+        indexes=indexes,
+        minibatch_size=config.minibatch_size,
+        device=device,
+        precision=config.precision,
+    )
+    val_total, kl_total, steps = 0.0, 0.0, 0
+    agent.train()
+    for _ in range(config.critic_epochs):
+        rel_order = bucketed_minibatch_order(
+            len(indexes), minibatch_size=config.minibatch_size, row_sizes=all_row_sizes, rng=rng
+        )
+        order = indexes[rel_order]
+        with _epoch_catalog_cache(agent, optimizer, max_grad_norm=config.max_grad_norm) as catalog_pair:
+            for start in range(0, len(order), config.minibatch_size):
+                idx = order[start : start + config.minibatch_size]
+                mb_obs = batch.observations.gather([(batch.observations, int(i)) for i in idx.tolist()])
+                obs_t = move_to_device(agent.prepare(mb_obs, include_programs=False), device)
+                with _forward_autocast(config.precision, device):
+                    logits, value_output = agent.forward_distribution(obs_t)
+                logits, value_output = logits.float(), value_output.float()
+                val_loss, kl_loss = _critic_minibatch_step(
+                    agent,
+                    optimizer,
+                    logits=logits,
+                    value_output=value_output,
+                    old_logs=_slice_old_logs(cached_old_logs, idx, width=int(logits.shape[-1]), device=device),
+                    value_targets=value_targets[idx].to(device),
+                    legal_mask=obs_t.legal.bool(),
+                    kl_coef=config.ppg_kl_coef,
+                    max_grad_norm=config.max_grad_norm,
+                    catalog_pair=catalog_pair,
+                )
+                val_total += val_loss
+                kl_total += kl_loss
+                steps += 1
+    denom = max(steps, 1)
+    return val_total / denom, kl_total / denom
 
 
 def _open_local_collector(
@@ -246,7 +382,8 @@ def update_step(
     )
     total_rows = int(batch.actions.size)
     active_indexes = training_row_indexes(selected_mask, filter_scope=config.filter_scope)
-    row_sizes = observation_row_sizes(batch.observations)[active_indexes]
+    all_row_sizes = observation_row_sizes(batch.observations)
+    row_sizes = all_row_sizes[active_indexes]
     flat_actions = batch.actions.reshape(-1)
     totals = dict.fromkeys(_METRIC_KEYS, 0.0)
     steps = 0
@@ -294,16 +431,35 @@ def update_step(
                     totals[key] += value
                 totals["grad_norm"] += grad_norm
                 steps += 1
+    critic_value_loss, critic_kl = _run_critic_phase(
+        agent,
+        optimizer,
+        batch=batch,
+        value_targets=value_targets,
+        all_row_sizes=all_row_sizes,
+        config=config,
+        device=device,
+        rng=rng,
+    )
     if device.type == "mps":
         torch.mps.empty_cache()
     denom = max(steps, 1)
     seats_per_game = 2 if learning_seats == "both" else 1
     return UpdateStats(
-        total_rows,
-        int(selected_mask.sum().item()),
-        int(batch.dones.sum()) // seats_per_game,
-        *(totals[k] / denom for k in _METRIC_KEYS),
-        float(raw_flat.abs().mean().item()),
+        rows=total_rows,
+        selected_rows=int(selected_mask.sum().item()),
+        completed_games=int(batch.dones.sum()) // seats_per_game,
+        policy_loss=totals["policy_loss"] / denom,
+        value_loss=totals["value_loss"] / denom,
+        collection_kl=totals["collection_kl"] / denom,
+        magnet_kl=totals["magnet_kl"] / denom,
+        entropy=totals["entropy"] / denom,
+        clip_fraction=totals["clip_fraction"] / denom,
+        grad_norm=totals["grad_norm"] / denom,
+        mean_advantage_abs=float(raw_flat.abs().mean().item()),
+        z_loss=totals["z_loss"] / denom,
+        critic_value_loss=critic_value_loss,
+        critic_kl=critic_kl,
     )
 
 
