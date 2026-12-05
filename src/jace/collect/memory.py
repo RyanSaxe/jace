@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     import managym
 
+    from jace.belief import PriorBackend
     from jace.policy.spec import MemoryMode
 
 __all__ = (
@@ -60,6 +61,20 @@ class _SlotState:
     hidden: Tensor  # [L, H] on provider device
     prev_revealed: Tensor | None  # float32 [C] on CPU
     prev_spells: float = 0.0
+    prev_deck_prior: Tensor | None = None  # float32 [C] on provider device
+
+
+def _revealed_delta(rev: Tensor, prev_revealed: Tensor | None) -> tuple[bool, float, int]:
+    if prev_revealed is None:
+        newly_total = float(rev.sum().item())
+        card_id = int(rev.argmax().item()) if newly_total > 0.0 else -1
+        return True, newly_total, card_id
+    if torch.equal(rev, prev_revealed):
+        return False, 0.0, -1
+    delta_rev = (rev - prev_revealed).clamp_min(0.0)
+    newly_total = float(delta_rev.sum().item())
+    card_id = int(delta_rev.argmax().item()) if newly_total > 0.0 else -1
+    return True, newly_total, card_id
 
 
 class LiveBeliefMemory:
@@ -77,6 +92,7 @@ class LiveBeliefMemory:
         memory_mode: MemoryMode,
         card_names: Sequence[str],
         prior: FormatPrior | None = None,
+        prior_backend: PriorBackend | None = None,
         device: str | torch.device = "cpu",
         clone_model: bool = True,
     ) -> None:
@@ -98,7 +114,24 @@ class LiveBeliefMemory:
         self._name_to_idx: dict[str, int] = {name: i for i, name in enumerate(self.card_names)}
         self._def_to_idx, self._basic_color = build_def_lookup_tables(self.card_names)
         self.prior: FormatPrior | None = prior
-        self._prior_backend = BayesianDeckPoolPrior()
+        self._device_prior: FormatPrior | None = (
+            None
+            if prior is None
+            else FormatPrior(
+                format_id=prior.format_id,
+                card_names=prior.card_names,
+                mean_copies=prior.mean_copies.detach().to(device=self._device, dtype=torch.float32),
+                cond_copies=prior.cond_copies.detach().to(device=self._device, dtype=torch.float32),
+                booster_fallback=prior.booster_fallback.detach().to(device=self._device, dtype=torch.float32),
+                deck_pool=None if prior.deck_pool is None else prior.deck_pool.detach().to(device=self._device),
+                copy_limits=(
+                    None
+                    if prior.copy_limits is None
+                    else prior.copy_limits.detach().to(device=self._device, dtype=torch.float32)
+                ),
+            )
+        )
+        self._prior_backend: PriorBackend = prior_backend if prior_backend is not None else BayesianDeckPoolPrior()
         model = copy.deepcopy(belief_net) if clone_model else belief_net
         model = model.to(self._device).eval()
         for param in model.parameters():
@@ -106,9 +139,7 @@ class LiveBeliefMemory:
         self.belief_net: BeliefNet = model
         self._layers = int(model.recurrent_history.layers) if model.recurrent_history is not None else 1
         self._hidden_dim = int(model.hidden_dim)
-        self._copy_limits: Tensor | None = (
-            None if prior is None or prior.copy_limits is None else prior.copy_limits.to(device=self._device)
-        )
+        self._copy_limits: Tensor | None = None if self._device_prior is None else self._device_prior.copy_limits
         self._card_table: Tensor | None = None
         self._slots: dict[tuple[int, int], _SlotState] = {}
         self._refresh_card_table()
@@ -140,11 +171,12 @@ class LiveBeliefMemory:
         inputs: BatchPublicBeliefInputs,
         *,
         slot_keys: Sequence[tuple[int, int]],
-    ) -> tuple[PublicStepInput, Tensor, list[_SlotState]]:
+    ) -> tuple[PublicStepInput, Tensor, list[_SlotState], list[int]]:
         events: list[Tensor] = []
         card_ids: list[int] = []
         hiddens: list[Tensor] = []
         states: list[_SlotState] = []
+        changed_prior_indices: list[int] = []
         for idx, key in enumerate(slot_keys):
             state = self._slots.get(key)
             if state is None:
@@ -156,9 +188,11 @@ class LiveBeliefMemory:
                 self._slots[key] = state
             rev = inputs.revealed[idx]
             sig = inputs.signals[idx]
-            delta_rev = rev if state.prev_revealed is None else (rev - state.prev_revealed).clamp_min(0.0)
-            newly_total = float(delta_rev.sum().item())
-            card_id = int(delta_rev.argmax().item()) if newly_total > 0.0 else -1
+            rev_changed, newly_total, card_id = _revealed_delta(rev, state.prev_revealed)
+            if rev_changed or state.prev_deck_prior is None:
+                changed_prior_indices.append(idx)
+            if rev_changed:
+                state.prev_revealed = rev.clone()
             cur_spells = float(sig[_SPELLS_CAST_SLOT].item())
             delta_spells = max(0.0, cur_spells - state.prev_spells)
             extra = torch.tensor(
@@ -173,7 +207,6 @@ class LiveBeliefMemory:
             events.append(torch.cat((sig[:GAMEPLAY_SIGNAL_DIM], extra), dim=0))
             card_ids.append(card_id)
             hiddens.append(state.hidden)
-            state.prev_revealed = rev.clone()
             state.prev_spells = cur_spells
             states.append(state)
 
@@ -185,7 +218,32 @@ class LiveBeliefMemory:
             zone_counts=inputs.zone_counts.to(device=self._device),
         )
         h_prev = torch.stack(hiddens, dim=1)
-        return step_input, h_prev, states
+        return step_input, h_prev, states, changed_prior_indices
+
+    def _resolve_deck_priors(
+        self,
+        revealed_dev: Tensor,
+        *,
+        device_prior: FormatPrior,
+        states: Sequence[_SlotState],
+        changed_indices: Sequence[int],
+    ) -> Tensor:
+        rows: list[Tensor | None] = [state.prev_deck_prior for state in states]
+        if changed_indices:
+            changed_idx = torch.tensor(changed_indices, dtype=torch.int64, device=self._device)
+            fresh = self._prior_backend.posterior_deck(
+                revealed_dev.index_select(0, changed_idx),
+                device_prior,
+            ).to(device=self._device, dtype=torch.float32)
+            for pos, batch_idx in enumerate(changed_indices):
+                row = fresh[pos].detach()
+                states[batch_idx].prev_deck_prior = row
+                rows[batch_idx] = row
+        resolved = [row for row in rows if row is not None]
+        if len(resolved) != len(rows):
+            msg = "deck prior cache missing after refresh"
+            raise RuntimeError(msg)
+        return torch.stack(resolved, dim=0)
 
     @torch.no_grad()
     def _step_inputs(
@@ -195,21 +253,27 @@ class LiveBeliefMemory:
         slot_keys: Sequence[tuple[int, int]],
         device: torch.device,
     ) -> tuple[Tensor | None, Tensor | None]:
-        step_input, h_prev, states = self._build_step_and_hidden(inputs, slot_keys=slot_keys)
+        step_input, h_prev, states, changed_prior_indices = self._build_step_and_hidden(inputs, slot_keys=slot_keys)
         if self.memory_mode == "gru_film":
             h_next = self.belief_net.step_history(step_input, hidden=h_prev, card_embeddings=self._card_table)
             for idx, state in enumerate(states):
                 state.hidden = h_next[:, idx].detach()
             return h_next[-1].detach().to(device=device), None
 
-        if self.prior is None:
+        if self._device_prior is None:
             msg = f"memory_mode={self.memory_mode!r} requires a FormatPrior"
             raise RuntimeError(msg)
-        deck_prior = self._prior_backend.posterior_deck(inputs.revealed, self.prior).to(device=self._device)
+        revealed_dev = inputs.revealed.to(device=self._device)
+        deck_prior = self._resolve_deck_priors(
+            revealed_dev,
+            device_prior=self._device_prior,
+            states=states,
+            changed_indices=changed_prior_indices,
+        )
         out = self.belief_net.step_belief(
             step_input,
             deck_prior=deck_prior,
-            revealed_counts=inputs.revealed.to(device=self._device),
+            revealed_counts=revealed_dev,
             gameplay_signals=inputs.signals.to(device=self._device),
             opp_hand_size=inputs.hand_sizes.to(device=self._device),
             opp_library_size=inputs.lib_sizes.to(device=self._device),
