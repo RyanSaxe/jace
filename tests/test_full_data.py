@@ -308,6 +308,25 @@ def test_cross_set_eval_config_defaults_and_cli_overrides(tmp_path: Path) -> Non
     assert default_cfg.cross_set_eval_deals == 100
     assert default_cfg.cross_set_eval_deck_count == 40
     assert default_cfg.cross_set_eval_seed == 9901
+    assert default_cfg.backbone == "modern"
+    assert default_cfg.hidden_dim == 384
+    assert default_cfg.attention_layers == 6
+    assert default_cfg.stream_norm is True
+    assert default_cfg.focus_film is True
+    assert default_cfg.z_loss_coef == pytest.approx(1e-4)
+    assert default_cfg.minibatch_size == 512
+    assert default_cfg.learning_rate == pytest.approx(1e-4)
+    assert default_cfg.schedule_kind == "damped"
+    assert default_cfg.magnet_kl == pytest.approx(0.1)
+    assert default_cfg.ema == pytest.approx(0.996)
+    assert default_cfg.snapshot_every == 5
+    assert default_cfg.updates == 2500
+    assert default_cfg.eval_every == 100
+    assert default_cfg.belief_stream.encoder_kind == "gru"
+    assert default_cfg.memory_mode == "none"
+
+    no_ema_cfg = _parse_args([*base_argv, "--no-ema"])
+    assert no_ema_cfg.ema is None
 
     disabled_cfg = _parse_args([*base_argv, "--cross-set-eval-every", "0"])
     assert disabled_cfg.cross_set_eval_every == 0

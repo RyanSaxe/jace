@@ -237,6 +237,7 @@ def resolve_search_player_spec(
     decks_path: Path | None = None,
     deals: Sequence[Deal] = (),
     device: str = "cpu",
+    confidence_skip_prob: float | None = 0.98,
     root_filter: ActionFilterKind = "all",
     root_filter_param: float = 0.5,
     root_max_actions: int | None = None,
@@ -257,6 +258,7 @@ def resolve_search_player_spec(
         worlds=worlds,
         horizon_plies=horizon_plies,
         prior_only=prior_only,
+        confidence_skip_prob=confidence_skip_prob,
         root_filter=root_filter,
         root_filter_param=root_filter_param,
         root_max_actions=root_max_actions,
@@ -396,6 +398,7 @@ def run_search_arena_match(
             decks_path=resolved_decks,
             deals=deal_list,
             device=device,
+            confidence_skip_prob=summary.confidence_skip_prob,
             root_filter=parse_action_filter(summary.root_filter),
             root_filter_param=summary.root_filter_param,
             root_max_actions=summary.root_max_actions,
@@ -444,11 +447,13 @@ def _parse_search_configs(args: argparse.Namespace) -> list[SearchConfigSummary 
         return [None]
     belief_id = "prior-only" if args.belief_prior_only else args.belief_id
     worlds_list = [int(part.strip()) for part in str(args.search_worlds).split(",") if part.strip()]
+    horizon = None if args.horizon is not None and args.horizon <= 0 else args.horizon
     return [
         SearchConfigSummary(
             worlds=worlds,
-            horizon=args.horizon,
+            horizon=horizon,
             belief_id=belief_id,
+            confidence_skip_prob=args.confidence_skip_prob,
             root_filter=args.root_filter,
             root_filter_param=args.root_filter_param,
             root_max_actions=args.root_max_actions,
@@ -475,7 +480,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--num-workers", type=int, default=8)
     p_match.add_argument("--decks-path", default=None)
     p_match.add_argument("--search-worlds", default=None)
-    p_match.add_argument("--horizon", type=int, default=None)
+    p_match.add_argument("--horizon", type=int, default=24, help="Rollout horizon in plies (0 for full rollouts).")
+    p_match.add_argument(
+        "--confidence-skip-prob",
+        type=float,
+        default=0.98,
+        help="Skip search when top policy probability >= threshold (default 0.98).",
+    )
+    p_match.add_argument(
+        "--no-confidence-skip",
+        dest="confidence_skip_prob",
+        action="store_const",
+        const=None,
+        help="Disable confidence gating and search every decision.",
+    )
     p_match.add_argument("--belief-id", default=None)
     p_match.add_argument("--no-search", action="store_true")
     p_match.add_argument("--belief-prior-only", action="store_true")

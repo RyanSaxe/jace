@@ -131,7 +131,7 @@ def _parse_encoder_kind(raw: object) -> HistoryMode:
 @dataclass(frozen=True, slots=True)
 class BeliefStreamSpec:
     enabled: bool = False
-    encoder_kind: HistoryMode = "transformer"
+    encoder_kind: HistoryMode = "gru"
     every: int = 1
     steps_per_update: int = 4
     batch_size: int = 256
@@ -155,7 +155,7 @@ class BeliefStreamSpec:
     def from_namespace(cls, ns: argparse.Namespace) -> BeliefStreamSpec:
         return cls(
             enabled=bool(ns.belief_stream),
-            encoder_kind=_parse_encoder_kind(getattr(ns, "belief_encoder", "transformer")),
+            encoder_kind=_parse_encoder_kind(getattr(ns, "belief_encoder", "gru")),
             every=max(1, int(ns.belief_stream_every)),
             steps_per_update=max(1, int(ns.belief_stream_steps)),
             batch_size=max(8, int(ns.belief_stream_batch_size)),
@@ -172,7 +172,7 @@ class BeliefStreamSpec:
 
 def add_belief_stream_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--belief-stream", action="store_true", default=False)
-    parser.add_argument("--belief-encoder", choices=("transformer", "gru"), default="transformer")
+    parser.add_argument("--belief-encoder", choices=("transformer", "gru"), default="gru")
     parser.add_argument("--belief-stream-every", type=int, default=1)
     parser.add_argument("--belief-stream-steps", type=int, default=4)
     parser.add_argument("--belief-stream-batch-size", type=int, default=256)

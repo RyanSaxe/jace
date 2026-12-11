@@ -113,10 +113,16 @@ def _decode_search_config(raw: object) -> SearchConfigSummary | None:
     horizon_raw = raw.get("horizon")
     belief_raw = raw.get("belief_id")
     rmax_raw = raw.get("root_max_actions")
+    cskip_val = (
+        (_req_float(raw, "confidence_skip_prob") if raw["confidence_skip_prob"] is not None else None)
+        if "confidence_skip_prob" in raw
+        else 0.98
+    )
     return SearchConfigSummary(
         worlds=_req_int(raw, "worlds"),
         horizon=_req_int(raw, "horizon") if horizon_raw is not None else None,
         belief_id=str(belief_raw) if belief_raw is not None else None,
+        confidence_skip_prob=cskip_val,
         root_filter=str(raw.get("root_filter", "all")),
         root_filter_param=_opt_float(raw, "root_filter_param", default=0.5),
         root_max_actions=_req_int(raw, "root_max_actions") if rmax_raw is not None else None,

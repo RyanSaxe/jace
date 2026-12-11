@@ -281,6 +281,17 @@ def test_arena_match_wired_search_and_cli_sweep(tmp_path: Path) -> None:
     assert all(r.ms_per_decision_a > 0.0 for r in sweep_records)
     assert len({r.match_id for r in sweep_records}) == 2
 
+    # Base Exp2 defaults: SearchConfig & arena CLI default to horizon=24, confidence_skip_prob=0.98, all-root.
+    assert SearchConfig().confidence_skip_prob == pytest.approx(0.98)
+    assert SearchConfig().horizon_plies == 24
+    assert SearchConfig().root_filter == "all"
+    assert player_id_for("m", SearchConfigSummary(worlds=16, horizon=24, confidence_skip_prob=None)) == (
+        "m[search:w16,h24,cs=none]"
+    )
+    assert player_id_for("m", SearchConfigSummary(worlds=16, horizon=24, confidence_skip_prob=0.9)) == (
+        "m[search:w16,h24,cs=0.9]"
+    )
+
 
 def test_sample_opponent_worlds_materializes_absent_card_and_preserves_graveyard() -> None:
     deal = build_deals(elemental_decks(), count=1, seed=42, decklists="closed")[0]

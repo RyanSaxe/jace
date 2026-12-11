@@ -119,7 +119,7 @@ class SearchConfig:
     temperature: float = 0.0
     prior_only: bool = False
     prior_alpha: float = 0.0
-    confidence_skip_prob: float | None = None
+    confidence_skip_prob: float | None = 0.98
     probe_worlds: int = 0
     probe_expand_confidence: float = 0.90
     probe_expand_margin: float = 0.0
