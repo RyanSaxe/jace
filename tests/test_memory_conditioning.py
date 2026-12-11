@@ -377,18 +377,18 @@ def test_full_data_cli_memory_mode_fail_fast_validation() -> None:
     base = ["--runs-dir", "runs", "--run-id", "r1", "--decks-path", "decks.pt"]
     default_cfg = _parse_args(base)
     assert default_cfg.memory_mode == "none"
-    assert default_cfg.belief_stream.encoder_kind == "transformer"
+    assert default_cfg.belief_stream.encoder_kind == "gru"
 
     with pytest.raises(ValueError, match="requires --belief-stream"):
         _parse_args([*base, "--memory-mode", "gru_film"])
 
     with pytest.raises(ValueError, match="requires --belief-encoder gru"):
-        _parse_args([*base, "--memory-mode", "gru_film", "--belief-stream"])
+        _parse_args([*base, "--memory-mode", "gru_film", "--belief-stream", "--belief-encoder", "transformer"])
 
     with pytest.raises(ValueError, match="requires --belief-encoder gru"):
         _parse_args([*base, "--memory-mode", "expected_hand", "--belief-stream", "--belief-encoder", "transformer"])
 
-    ok_cfg = _parse_args([*base, "--memory-mode", "both", "--belief-stream", "--belief-encoder", "gru"])
+    ok_cfg = _parse_args([*base, "--memory-mode", "both", "--belief-stream"])
     assert ok_cfg.memory_mode == "both"
     assert ok_cfg.belief_stream.enabled is True
     assert ok_cfg.belief_stream.encoder_kind == "gru"

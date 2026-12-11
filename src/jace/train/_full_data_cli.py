@@ -85,19 +85,19 @@ class FullDataConfig:
     experiment: str
     run_id: str
     decks_path: Path
-    updates: int = 1800
+    updates: int = 2500
     num_envs: int = 64
     steps_per_env: int = 64
     epochs: int = 1
-    minibatch_size: int = 1024
-    learning_rate: float = 2.5e-4
+    minibatch_size: int = 512
+    learning_rate: float = 1e-4
     max_grad_norm: float = 0.267
-    hidden_dim: int = 160
-    attention_layers: int = 2
-    backbone: BackboneKind = "legacy"
+    hidden_dim: int = 384
+    attention_layers: int = 6
+    backbone: BackboneKind = "modern"
     memory_mode: MemoryMode = "none"
-    stream_norm: bool = False
-    focus_film: bool = False
+    stream_norm: bool = True
+    focus_film: bool = True
     live_tokens: bool | None = None
     precision: PrecisionChoice = "auto"
     lam_policy: float = 0.5
@@ -107,16 +107,16 @@ class FullDataConfig:
     min_advantage: float = 0.01
     clip: float = 0.2
     collection_kl: float = 0.1
-    magnet_kl: float = 0.01
+    magnet_kl: float = 0.1
     value_coef: float = 1.0
-    z_loss_coef: float = 0.0
+    z_loss_coef: float = 1e-4
     critic_epochs: int = 0
     ppg_kl_coef: float = 1.0
-    schedule_kind: str = "decay"
+    schedule_kind: str = "damped"
     schedule_decay: float = 9.0
-    ema: float | None = None
+    ema: float | None = 0.996
     snapshot_fraction: float = 0.25
-    snapshot_every: int = 10
+    snapshot_every: int = 5
     snapshot_pool_size: int = 16
     snapshot_matching: Literal["uniform", "even_odds"] = "even_odds"
     log_grad_agreement: bool = True
@@ -131,7 +131,7 @@ class FullDataConfig:
     curriculum_blend_updates: int = 10
     collect_device: str = "cpu"
     learn_device: str = field(default_factory=default_device_name)
-    eval_every: int = 40
+    eval_every: int = 100
     resume_save_every: int = 25
     eval_deals: int = 100
     eval_opponents: tuple[str, ...] = ("heuristic",)
@@ -389,17 +389,17 @@ def parse_full_data_args(argv: Sequence[str] | None) -> FullDataConfig:
     parser.add_argument("--experiment", default="full-data")
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--decks-path", type=Path, required=True)
-    parser.add_argument("--updates", type=int, default=1800)
+    parser.add_argument("--updates", type=int, default=2500)
     parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--steps-per-env", type=int, default=64)
     parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--minibatch-size", type=int, default=1024)
-    parser.add_argument("--lr", dest="learning_rate", type=float, default=2.5e-4)
+    parser.add_argument("--minibatch-size", type=int, default=512)
+    parser.add_argument("--lr", dest="learning_rate", type=float, default=1e-4)
     parser.add_argument("--max-grad-norm", type=float, default=0.267)
     add_full_data_rl_args(parser)
     parser.add_argument("--collect-device", default="cpu")
     parser.add_argument("--learn-device", default=default_device_name())
-    parser.add_argument("--eval-every", type=int, default=40)
+    parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--resume-save-every", type=int, default=25)
     parser.add_argument("--eval-deals", type=int, default=100)
     parser.add_argument(

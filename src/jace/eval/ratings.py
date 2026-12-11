@@ -34,6 +34,7 @@ _BT_TOL = 1e-9
 _BT_MAX_STEP = 2.0
 _BT_DIFF_CLAMP = 20.0
 _MIN_BOOT_SAMPLES = 2
+_DEFAULT_CONFIDENCE_SKIP_PROB = 0.98
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,7 @@ class SearchConfigSummary:
     worlds: int
     horizon: int | None
     belief_id: str | None = None
+    confidence_skip_prob: float | None = _DEFAULT_CONFIDENCE_SKIP_PROB
     root_filter: str = "all"
     root_filter_param: float = 0.5
     root_max_actions: int | None = None
@@ -92,6 +94,10 @@ class BradleyTerryRating:
 
 def _selective_id_suffix(search: SearchConfigSummary) -> str:
     parts: list[str] = []
+    if search.confidence_skip_prob is None:
+        parts.append("cs=none")
+    elif search.confidence_skip_prob != _DEFAULT_CONFIDENCE_SKIP_PROB:
+        parts.append(f"cs={search.confidence_skip_prob:g}")
     if search.root_filter != "all":
         parts.append(f"rf={search.root_filter}({search.root_filter_param:g})")
     if search.root_max_actions is not None:

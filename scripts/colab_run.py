@@ -29,10 +29,12 @@ from typing import TYPE_CHECKING
 
 from _colab_remote import (
     COLAB_CMD,
+    DEFAULT_DOWNLOAD_CHUNK_BYTES,
     DEFAULT_EVAL_STALL_TIMEOUT_S,
     DEFAULT_EXPERIMENT,
     DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES,
     DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES,
+    DEFAULT_MAX_RSS_GB,
     DEFAULT_MAX_STALL_RESTARTS,
     DEFAULT_POLL_INTERVAL_S,
     DEFAULT_REPO_URL,
@@ -147,10 +149,14 @@ def _validate_numeric_settings(cfg: ColabRunConfig) -> None:
     if cfg.poll_interval_s < 0 or cfg.sync_interval_s < 0:
         msg = f"intervals must be >= 0, got poll={cfg.poll_interval_s}, sync={cfg.sync_interval_s}"
         raise ValueError(msg)
-    if cfg.upload_chunk_bytes <= 0 or cfg.gzip_upload_threshold_bytes <= 0:
+    if cfg.upload_chunk_bytes <= 0 or cfg.download_chunk_bytes <= 0 or cfg.gzip_upload_threshold_bytes <= 0:
         msg = (
-            f"upload thresholds must be > 0, got chunk={cfg.upload_chunk_bytes}, gzip={cfg.gzip_upload_threshold_bytes}"
+            f"transfer thresholds must be > 0, got upload_chunk={cfg.upload_chunk_bytes}, "
+            f"download_chunk={cfg.download_chunk_bytes}, gzip={cfg.gzip_upload_threshold_bytes}"
         )
+        raise ValueError(msg)
+    if cfg.max_rss_gb < 0.0:
+        msg = f"max_rss_gb must be >= 0, got {cfg.max_rss_gb}"
         raise ValueError(msg)
 
 
@@ -205,6 +211,11 @@ def _parse_poll_token(stdout: str, prefix: str) -> str | None:
 
 def _parse_remote_lines(stdout: str) -> int | None:
     raw = _parse_poll_token(stdout, "LINES=")
+    return int(raw) if raw is not None and raw.isdigit() else None
+
+
+def _parse_remote_rss_mb(stdout: str) -> int | None:
+    raw = _parse_poll_token(stdout, "RSS_MB=")
     return int(raw) if raw is not None and raw.isdigit() else None
 
 
@@ -308,16 +319,20 @@ class _StallTracker:
         if not stdout.strip() or ("ALIVE=" not in stdout and "LINES=" not in stdout):
             return self._record_poll_failure(cfg)
         self.consecutive_poll_failures = 0
+        rss_mb = _parse_remote_rss_mb(stdout)
+        rss_exceeded = cfg.max_rss_gb > 0.0 and rss_mb is not None and rss_mb >= cfg.max_rss_gb * 1024.0
         lines = _parse_remote_lines(stdout)
-        if lines is not None and (self.last_lines is None or lines > self.last_lines):
+        if not rss_exceeded and lines is not None and (self.last_lines is None or lines > self.last_lines):
             self.last_lines = lines
             self.last_progress = clock()
             return None
         threshold = (
             cfg.eval_stall_timeout_s if _is_in_eval_window(stdout, eval_every=self.eval_every) else cfg.stall_timeout_s
         )
-        if threshold <= 0 or (clock() - self.last_progress) < threshold:
+        if not rss_exceeded and (threshold <= 0 or (clock() - self.last_progress) < threshold):
             return None
+        if rss_exceeded:
+            _LOGGER.warning("training RSS %d MiB reached %.1f GiB limit; triggering restart", rss_mb, cfg.max_rss_gb)
         if self.restarts >= cfg.max_stall_restarts:
             _LOGGER.error("stall watchdog exhausted %d restarts; stopping VM", cfg.max_stall_restarts)
             return 124
@@ -345,7 +360,7 @@ def _watch_remote_training(
     sync_every = max(1, cfg.sync_interval_s // max(1, cfg.poll_interval_s)) if cfg.sync_interval_s > 0 else 0
     ticks = 0
     snapshots = set() if discovered_snapshots is None else discovered_snapshots
-    eval_every = extract_int_flag(cfg.extra_args, flag="--eval-every", default=40)
+    eval_every = extract_int_flag(cfg.extra_args, flag="--eval-every", default=100)
     tracker = _StallTracker(last_lines=None, last_progress=clock(), eval_every=eval_every)
     while True:
         if cfg.poll_interval_s > 0:
@@ -513,6 +528,18 @@ def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
         help="max consecutive failed/empty colab exec polls before exiting (0 retries forever)",
     )
     parser.add_argument(
+        "--max-rss-gb",
+        type=float,
+        default=DEFAULT_MAX_RSS_GB,
+        help="restart training with a shifted seed if process tree RSS reaches this GiB limit (0 disables)",
+    )
+    parser.add_argument(
+        "--download-chunk-mb",
+        type=int,
+        default=DEFAULT_DOWNLOAD_CHUNK_BYTES // (1024 * 1024),
+        help="chunk size in MiB for verified chunked downloads of large resume checkpoints",
+    )
+    parser.add_argument(
         "--tar-sync",
         action="store_true",
         default=False,
@@ -557,6 +584,8 @@ def _parse_args(argv: Sequence[str] | None) -> ColabRunConfig:
         eval_stall_timeout_s=ns.eval_stall_timeout_s,
         max_stall_restarts=ns.max_stall_restarts,
         max_consecutive_poll_failures=ns.max_poll_failures,
+        max_rss_gb=ns.max_rss_gb,
+        download_chunk_bytes=ns.download_chunk_mb * 1024 * 1024,
         reuse_session=reuse_session,
         keep_vm=ns.keep_vm,
         dry_run=ns.dry_run,

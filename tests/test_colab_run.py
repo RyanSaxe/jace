@@ -20,11 +20,12 @@ import os
 import subprocess
 import tarfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
-from _colab_remote import sync_once
+from _colab_remote import download_file_chunked, sync_once
 from colab_run import (
     DEFAULT_POLL_INTERVAL_S,
     ColabRunConfig,
@@ -43,7 +44,6 @@ from colab_run import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -859,3 +859,81 @@ def test_gzip_ssh_tar_sync_extracts_artifacts_and_falls_back_on_error(tmp_path: 
     # Dry-run plan reflects --tar-sync.
     plan = format_dry_run_plan(cfg)
     assert "tar --warning=no-file-changed" in plan
+
+
+def test_chunked_download_verifies_sha256_retries_and_skips_unchanged(tmp_path: Path) -> None:
+    decks = _make_decks(tmp_path)
+    payload = b"resume-state-bytes-" * 10
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    chunks = {"part-0000": payload[:80], "part-0001": payload[80:]}
+    failed_once = [False]
+    downloads: list[str] = []
+
+    def fake_runner(
+        args: Sequence[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+        input_bytes: bytes | None = None,
+        capture_bytes: bool = False,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        _ = (check, input_bytes, capture_bytes, timeout)
+        sub = args[4]
+        if sub == "exec" and input_text and "CHUNKED_SHA" in input_text:
+            return CommandResult(0, f"CHUNKED_SHA={expected_sha} CHUNKED_PARTS=part-0000,part-0001\n")
+        if sub == "exec" and input_text and "rmtree" in input_text:
+            return CommandResult(0, "")
+        if sub == "download":
+            part_name = args[7].rsplit("/", 1)[-1]
+            downloads.append(part_name)
+            if part_name == "part-0001" and not failed_once[0]:
+                failed_once[0] = True
+                return CommandResult(1, "")
+            Path(args[8]).write_bytes(chunks[part_name])
+            return CommandResult(0, "")
+        return CommandResult(0, "")
+
+    cfg = ColabRunConfig(
+        session="chunk-dl",
+        decks_path=decks,
+        backup_dir=tmp_path / "backup",
+        run_id="r-chunk",
+        download_chunk_bytes=80,
+    )
+    dst = tmp_path / "backup" / "checkpoints" / "resume-state.pt"
+    assert download_file_chunked(cfg, remote_path="/content/r/resume-state.pt", local_path=dst, runner=fake_runner)
+    assert dst.read_bytes() == payload
+    assert downloads == ["part-0000", "part-0001", "part-0001"]
+
+    # Second call with identical local sha256 skips all chunk downloads.
+    downloads.clear()
+    assert download_file_chunked(cfg, remote_path="/content/r/resume-state.pt", local_path=dst, runner=fake_runner)
+    assert downloads == []
+
+
+def test_stall_tracker_restarts_immediately_when_rss_exceeds_limit(tmp_path: Path) -> None:
+    decks = _make_decks(tmp_path)
+    cfg = ColabRunConfig(
+        session="rss-guard",
+        decks_path=decks,
+        backup_dir=tmp_path / "backup",
+        run_id="r-rss",
+        poll_interval_s=0,
+        sync_interval_s=0,
+        stall_timeout_s=3600,
+        max_stall_restarts=2,
+        max_rss_gb=40.0,
+    )
+    runner = _RecordingRunner()
+    tracker = _StallTracker(last_lines=None, last_progress=0.0, eval_every=100)
+    assert "RSS_MB=" in remote_poll_code("/content/runs/colab/r-rss")
+    # Below limit: healthy progress, no restart.
+    ok_poll = "ALIVE=True PID=42 RSS_MB=12000 LINES=5\n"
+    assert tracker.observe(ok_poll, cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=lambda: 1.0) is None
+    assert tracker.restarts == 0
+    # At/above 40 GiB (40960 MiB): triggers restart even when LINES increased.
+    oom_poll = "ALIVE=True PID=42 RSS_MB=42000 LINES=6\n"
+    assert tracker.observe(oom_poll, cfg=cfg, remote_run_dir_path="/r", runner=runner, clock=lambda: 2.0) is None
+    assert tracker.restarts == 1
+    assert any(c.cmd[4] == "exec" and c.input_text and "--seed 1001" in c.input_text for c in runner.calls)

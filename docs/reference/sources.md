@@ -278,9 +278,9 @@ what jace does instead.
   Wortsman et al., 2023. Reproduces output logit divergence at small scale
   without weight decay and validates the `1e-4 * log(Z)^2` z-loss across scales.
 
-  In jace, this motivates using `z_loss_coef=1e-4` (opt-in via `--z-loss-coef`,
-  defaulting to `0.0` for legacy parity) to keep policy logits bounded during
-  self-play training.
+  In jace, this motivates using `z_loss_coef=1e-4` (default in
+  `jace.train.full_data`, configurable via `--z-loss-coef` with `0.0` for legacy
+  parity) to keep policy logits bounded during self-play training.
 
 ## Policy backbone
 

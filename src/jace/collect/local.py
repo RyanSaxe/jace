@@ -51,17 +51,17 @@ _GAME_ERROR_POLICY = GameErrorPolicy(threshold=0.05, window=200, warmup=100, rec
 
 
 def add_full_data_rl_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--hidden-dim", type=int, default=160)
-    parser.add_argument("--attention-layers", type=int, default=2)
-    parser.add_argument("--backbone", choices=("legacy", "modern"), default="legacy")
+    parser.add_argument("--hidden-dim", type=int, default=384)
+    parser.add_argument("--attention-layers", type=int, default=6)
+    parser.add_argument("--backbone", choices=("legacy", "modern"), default="modern")
     parser.add_argument(
         "--memory-mode",
         choices=("none", "gru_film", "expected_hand", "both"),
         default="none",
     )
-    parser.add_argument("--stream-norm", action="store_true", default=False)
+    parser.add_argument("--stream-norm", action="store_true", default=True)
     parser.add_argument("--no-stream-norm", dest="stream_norm", action="store_false")
-    parser.add_argument("--focus-film", action="store_true", default=False)
+    parser.add_argument("--focus-film", action="store_true", default=True)
     parser.add_argument("--no-focus-film", dest="focus_film", action="store_false")
     parser.add_argument("--live-tokens", dest="live_tokens", action="store_true", default=None)
     parser.add_argument("--no-live-tokens", dest="live_tokens", action="store_false")
@@ -73,16 +73,17 @@ def add_full_data_rl_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-advantage", type=float, default=0.01)
     parser.add_argument("--clip", type=float, default=0.2)
     parser.add_argument("--collection-kl", type=float, default=0.1)
-    parser.add_argument("--magnet-kl", type=float, default=0.01)
+    parser.add_argument("--magnet-kl", type=float, default=0.1)
     parser.add_argument("--value-coef", type=float, default=1.0)
-    parser.add_argument("--z-loss-coef", type=float, default=0.0)
+    parser.add_argument("--z-loss-coef", type=float, default=1e-4)
     parser.add_argument("--critic-epochs", type=int, default=0)
     parser.add_argument("--ppg-kl-coef", type=float, default=1.0)
-    parser.add_argument("--schedule-kind", choices=("damped", "decay", "none"), default="decay")
+    parser.add_argument("--schedule-kind", choices=("damped", "decay", "none"), default="damped")
     parser.add_argument("--schedule-decay", type=float, default=9.0)
-    parser.add_argument("--ema", type=float, default=None)
+    parser.add_argument("--ema", type=float, default=0.996)
+    parser.add_argument("--no-ema", dest="ema", action="store_const", const=None)
     parser.add_argument("--snapshot-fraction", type=float, default=0.25)
-    parser.add_argument("--snapshot-every", type=int, default=10)
+    parser.add_argument("--snapshot-every", type=int, default=5)
     parser.add_argument("--snapshot-pool-size", type=int, default=16)
     parser.add_argument("--snapshot-matching", choices=("uniform", "even_odds"), default="even_odds")
     parser.add_argument("--log-grad-agreement", action="store_true", default=True)

@@ -17,9 +17,9 @@ over `managym`. Pure-tensor RL math lives in `jace.rl`, collection in
 | --- | --- |
 | Observations | `policy_input_version=11`, closed decklists, 80 cards and 64 permanents per side |
 | Card encoder | Semantic encoder over `managym` program tokens (cached once per epoch) |
-| Trunk | Transformer width `160` (`full_data`) or `64` (`ten_decks`), `2` layers, `4` heads |
-| Action head | FiLM-conditioned legal action embeddings (`policy_film=True`) |
-| Value head | `categorical_wdl` (Loss / Draw / Win logits) with `masked_mean` pooling |
+| Trunk | `modern` Pre-LN RMSNorm + SwiGLU transformer (`384` width, `6` layers, `stream_norm`, `focus_film`) in `full_data`, or `64` width / `2` layers in `ten_decks` |
+| Action head | FiLM-conditioned legal action embeddings (`policy_film=True`) with logit z-loss (`z_loss_coef=1e-4`) |
+| Value head | `categorical_wdl` (Loss / Draw / Win logits) with attention pooling (`modern`) or `masked_mean` (`legacy`) |
 
 ## Core RL mechanics
 
@@ -55,9 +55,10 @@ Plain clipped `ppo_loss` with an entropy bonus is available for baselines.
 ## Snapshots and curricula
 
 - **`SnapshotPool` (`jace.rl.pool`).** FIFO ring of CPU weights (`max_size=16`,
-  saved every 10 updates). On `snapshot_fraction=0.25` of updates, one seat
-  plays a past checkpoint; `matching="even_odds"` samples proportional to
-  `max(0.05, p * (1 - p))` using each snapshot's EMA win rate `p`.
+  saved every 5 updates in `full_data`, paired with `ema=0.996`). On
+  `snapshot_fraction=0.25` of updates, one seat plays a past checkpoint;
+  `matching="even_odds"` samples proportional to `max(0.05, p * (1 - p))` using
+  each snapshot's EMA win rate `p`.
 - **Sharded deck loading (`jace.collect.{pool,local}`).** Workers load
   `decks.pt` once and rotate `UniformDecks` shards (`shard_size=512`, every 50
   updates).

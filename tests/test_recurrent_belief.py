@@ -402,9 +402,11 @@ def test_extract_public_zone_tokens_and_cli_history_mode_flag() -> None:
     assert len(seen_zones) > 0
 
     cfg_default = _parse_args(["--decks-path", "d.pt", "--out-dir", "o", "--format", "TLA"])
-    assert cfg_default.belief_history_mode == "transformer"
-    cfg_gru = _parse_args(["--decks-path", "d.pt", "--out-dir", "o", "--format", "TLA", "--belief-history-mode", "gru"])
-    assert cfg_gru.belief_history_mode == "gru"
+    assert cfg_default.belief_history_mode == "gru"
+    cfg_tx = _parse_args(
+        ["--decks-path", "d.pt", "--out-dir", "o", "--format", "TLA", "--belief-history-mode", "transformer"]
+    )
+    assert cfg_tx.belief_history_mode == "transformer"
 
 
 def test_gru_belief_net_learns_from_public_zone_history() -> None:

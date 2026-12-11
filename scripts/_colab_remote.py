@@ -2,9 +2,10 @@
 
 Defines the Colab launcher configuration and command protocols (`ColabRunConfig`,
 `CommandResult`, `CommandRunner`), remote bootstrap/launch/poll code generation with
-`/proc/{pid}/status` zombie detection (`is_proc_status_alive`), gzipped SSH stdin and
-chunked SHA-256 uploads, fast gzipped SSH tar sync (`sync_tar_ssh`), incremental
-checkpoint/games/forensics downloads, and dry-run plan formatting.
+`/proc/{pid}/status` zombie and process-tree RSS reporting (`is_proc_status_alive`),
+gzipped SSH stdin and chunked SHA-256 uploads, fast gzipped SSH tar sync
+(`sync_tar_ssh`), chunked SHA-256 verified downloads (`download_file_chunked`),
+incremental checkpoint/games/forensics downloads, and dry-run plan formatting.
 """
 
 from __future__ import annotations
@@ -21,16 +22,20 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from _colab_download import download_file_chunked as _download_file_chunked_impl
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 __all__ = (
     "CHECKPOINT_SUFFIXES",
     "COLAB_CMD",
+    "DEFAULT_DOWNLOAD_CHUNK_BYTES",
     "DEFAULT_EVAL_STALL_TIMEOUT_S",
     "DEFAULT_EXPERIMENT",
     "DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES",
     "DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES",
+    "DEFAULT_MAX_RSS_GB",
     "DEFAULT_MAX_STALL_RESTARTS",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_REPO_URL",
@@ -56,6 +61,7 @@ __all__ = (
     "build_preflight_args",
     "build_remote_script",
     "build_train_args",
+    "download_file_chunked",
     "extract_int_flag",
     "format_dry_run_plan",
     "incremental_artifact_targets",
@@ -94,7 +100,9 @@ DEFAULT_STALL_TIMEOUT_S = 180
 DEFAULT_EVAL_STALL_TIMEOUT_S = 1800
 DEFAULT_MAX_STALL_RESTARTS = 20
 DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 10
+DEFAULT_MAX_RSS_GB = 0.0
 DEFAULT_UPLOAD_CHUNK_BYTES = 48 * 1024 * 1024
+DEFAULT_DOWNLOAD_CHUNK_BYTES = 256 * 1024 * 1024
 DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
 
 COLAB_CMD: tuple[str, ...] = ("uvx", "--from", "google-colab-cli", "colab")
@@ -159,7 +167,9 @@ class ColabRunConfig:
     eval_stall_timeout_s: int = DEFAULT_EVAL_STALL_TIMEOUT_S
     max_stall_restarts: int = DEFAULT_MAX_STALL_RESTARTS
     max_consecutive_poll_failures: int = DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES
+    max_rss_gb: float = DEFAULT_MAX_RSS_GB
     upload_chunk_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES
+    download_chunk_bytes: int = DEFAULT_DOWNLOAD_CHUNK_BYTES
     gzip_upload_threshold_bytes: int = DEFAULT_GZIP_UPLOAD_THRESHOLD_BYTES
     reuse_session: bool = False
     keep_vm: bool = False
@@ -358,12 +368,27 @@ def remote_poll_code(remote_run_dir_path: str) -> str:
         "import json, pathlib, subprocess\n"
         f"pid_file, exit_file = pathlib.Path({REMOTE_PID_FILE!r}), pathlib.Path({REMOTE_EXIT_FILE!r})\n"
         "pid = int(pid_file.read_text().strip()) if pid_file.exists() else -1\n"
-        "alive = False\n"
+        "alive, rss_kb = False, 0\n"
         "if pid > 0:\n"
         "    st = pathlib.Path(f'/proc/{pid}/status')\n"
         "    if st.exists():\n"
         "        txt = st.read_text(errors='replace')\n"
         "        alive = ('State:\\tZ' not in txt) and ('State: Z' not in txt) and ('State:\\tX' not in txt)\n"
+        "        for ln in txt.splitlines():\n"
+        "            if ln.startswith('VmRSS:'):\n"
+        "                parts = ln.split()\n"
+        "                rss_kb += int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0\n"
+        "        for pdir in pathlib.Path('/proc').iterdir():\n"
+        "            if pdir.name.isdigit() and int(pdir.name) != pid:\n"
+        "                try:\n"
+        "                    ct = (pdir / 'status').read_text(errors='replace')\n"
+        "                except OSError:\n"
+        "                    continue\n"
+        "                if f'PPid:\\t{pid}\\n' in ct:\n"
+        "                    for ln in ct.splitlines():\n"
+        "                        if ln.startswith('VmRSS:'):\n"
+        "                            parts = ln.split()\n"
+        "                            rss_kb += int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0\n"
         "exit_code = exit_file.read_text().strip() if exit_file.exists() else ''\n"
         "try:\n"
         '    gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu",'
@@ -382,7 +407,7 @@ def remote_poll_code(remote_run_dir_path: str) -> str:
         "        pass\n"
         f"cp = pathlib.Path({checkpoints_path!r})\n"
         'snaps = ",".join(sorted(p.name for p in cp.glob("weights-u*.pt") if p.is_file())) if cp.is_dir() else ""\n'
-        'print(f"ALIVE={alive} EXIT={exit_code} PID={pid} LINES={len(lines)} '
+        'print(f"ALIVE={alive} EXIT={exit_code} PID={pid} RSS_MB={rss_kb // 1024} LINES={len(lines)} '
         'LAST_UPDATE={lu} LAST_KIND={lk} SNAPSHOTS={snaps} GPU=[{gpu}] LAST={last}")\n'
         f"lp = pathlib.Path({REMOTE_LOG_FILE!r})\n"
         'if not alive and lp.exists(): print("LOG_TAIL:\\n" + lp.read_text(errors="ignore")[-1500:])\n'
@@ -574,12 +599,24 @@ def _parse_artifact_line(line: str) -> tuple[str, int] | None:
     return (f"{subdir}/{name}", int(size_raw))
 
 
-def list_remote_artifacts(
+def _parse_sync_meta_stdout(stdout: str) -> tuple[list[tuple[str, int]], int]:
+    artifacts: list[tuple[str, int]] = []
+    resume_size = 0
+    for line in stdout.splitlines():
+        if line.startswith("RESUME_SIZE\t"):
+            raw = line.partition("\t")[2].strip()
+            resume_size = int(raw) if raw.isdigit() else resume_size
+        elif (item := _parse_artifact_line(line)) is not None:
+            artifacts.append(item)
+    return artifacts, resume_size
+
+
+def _list_remote_sync_meta(
     cfg: ColabRunConfig,
     *,
     remote_run_dir_path: str,
     runner: CommandRunner,
-) -> list[tuple[str, int]]:
+) -> tuple[list[tuple[str, int]], int]:
     list_code = (
         "import pathlib\n"
         f"root = pathlib.Path({remote_run_dir_path!r})\n"
@@ -589,6 +626,9 @@ def list_remote_artifacts(
         "        for p in sorted(d.iterdir()):\n"
         "            if p.is_file():\n"
         "                print(f'ARTIFACT\\t{sub}/{p.name}\\t{p.stat().st_size}')\n"
+        f"rs = root / 'checkpoints' / {RESUME_FILENAME!r}\n"
+        "if rs.is_file():\n"
+        "    print(f'RESUME_SIZE\\t{rs.stat().st_size}')\n"
     )
     try:
         result = runner(
@@ -599,10 +639,18 @@ def list_remote_artifacts(
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         _LOGGER.warning("remote artifact listing failed for %s: %s", remote_run_dir_path, exc)
-        return []
-    if result.returncode != 0:
-        return []
-    return [item for line in result.stdout.splitlines() if (item := _parse_artifact_line(line)) is not None]
+        return [], 0
+    return _parse_sync_meta_stdout(result.stdout) if result.returncode == 0 else ([], 0)
+
+
+def list_remote_artifacts(
+    cfg: ColabRunConfig,
+    *,
+    remote_run_dir_path: str,
+    runner: CommandRunner,
+) -> list[tuple[str, int]]:
+    artifacts, _ = _list_remote_sync_meta(cfg, remote_run_dir_path=remote_run_dir_path, runner=runner)
+    return artifacts
 
 
 def incremental_artifact_targets(
@@ -683,6 +731,49 @@ def sync_tar_ssh(
     return True
 
 
+def download_file_chunked(
+    cfg: ColabRunConfig,
+    *,
+    remote_path: str,
+    local_path: Path,
+    runner: CommandRunner,
+    retries: int = 3,
+) -> bool:
+    return _download_file_chunked_impl(
+        cfg,
+        remote_path=remote_path,
+        local_path=local_path,
+        colab_cmd=COLAB_CMD,
+        exec_timeout_s=REMOTE_EXEC_TIMEOUT_S,
+        transfer_timeout_s=TRANSFER_TIMEOUT_S,
+        runner=runner,
+        retries=retries,
+    )
+
+
+def _download_sync_target(
+    cfg: ColabRunConfig,
+    *,
+    remote_path: str,
+    local_path: Path,
+    resume_size: int,
+    runner: CommandRunner,
+) -> None:
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    if remote_path.endswith(f"/{RESUME_FILENAME}") and resume_size > cfg.download_chunk_bytes:
+        if not download_file_chunked(cfg, remote_path=remote_path, local_path=local_path, runner=runner):
+            _LOGGER.warning("chunked resume download failed for %s", remote_path)
+        return
+    cmd = (*COLAB_CMD, "download", "-s", cfg.session, remote_path, str(local_path))
+    try:
+        result = runner(cmd, check=False, timeout=TRANSFER_TIMEOUT_S)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        _LOGGER.warning("sync failed for %s: %s", remote_path, exc)
+        return
+    if result.returncode != 0:
+        _LOGGER.debug("sync skipped %s (exit %d)", remote_path, result.returncode)
+
+
 def sync_once(
     cfg: ColabRunConfig,
     *,
@@ -694,7 +785,7 @@ def sync_once(
     (cfg.backup_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
     if cfg.tar_sync and sync_tar_ssh(cfg, remote_run_dir_path=remote_run_dir, runner=runner, full=full):
         return
-    remote_artifacts = list_remote_artifacts(cfg, remote_run_dir_path=remote_run_dir, runner=runner)
+    remote_artifacts, resume_size = _list_remote_sync_meta(cfg, remote_run_dir_path=remote_run_dir, runner=runner)
     targets = [
         *sync_targets(cfg.backup_dir, remote_run_dir_path=remote_run_dir),
         *incremental_snapshot_targets(
@@ -709,15 +800,13 @@ def sync_once(
         ),
     ]
     for remote_path, local_path in targets:
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = (*COLAB_CMD, "download", "-s", cfg.session, remote_path, str(local_path))
-        try:
-            result = runner(cmd, check=False, timeout=TRANSFER_TIMEOUT_S)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-            _LOGGER.warning("sync failed for %s: %s", remote_path, exc)
-            continue
-        if result.returncode != 0:
-            _LOGGER.debug("sync skipped %s (exit %d)", remote_path, result.returncode)
+        _download_sync_target(
+            cfg,
+            remote_path=remote_path,
+            local_path=local_path,
+            resume_size=resume_size,
+            runner=runner,
+        )
 
 
 def _resolve_resume_dir(cfg: ColabRunConfig) -> Path | None:

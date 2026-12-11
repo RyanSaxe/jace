@@ -74,7 +74,7 @@ class BeliefExperimentConfig:
     sample_stride: int = 2
     max_actions: int = 600
     hidden_dim: int = 128
-    belief_history_mode: HistoryMode = "transformer"
+    belief_history_mode: HistoryMode = "gru"
     epochs: int = 25
     batch_size: int = 256
     lr: float = 2e-3
@@ -595,7 +595,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> BeliefExperimentConfig:
     parser.add_argument("--sample-stride", type=int, default=2)
     parser.add_argument("--max-actions", type=int, default=600)
     parser.add_argument("--hidden-dim", type=int, default=128)
-    parser.add_argument("--belief-history-mode", choices=("transformer", "gru"), default="transformer")
+    parser.add_argument("--belief-history-mode", choices=("transformer", "gru"), default="gru")
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
