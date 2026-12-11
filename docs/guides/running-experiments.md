@@ -21,17 +21,17 @@ Outputs go to `<runs-dir>/<experiment>/<run-id>/`.
 
 ## Full-data 17Lands self-play
 
-Train on cached 17Lands decks (`decks.pt`) with a nested curriculum, held-out
-mirrored evaluation, and atomic resume:
+Train on cached 17Lands decks (`decks.pt`) with Flagship defaults (`modern`
+`w384l6` backbone, `z_loss_coef=1e-4`, `stream_norm`, `focus_film`,
+`minibatch_size=512`, `damped` schedule, `ema=0.996`, periodic `FDN` cross-set
+eval, and atomic resume):
 
 ```sh
 uv run python -m jace.train.full_data \
   --runs-dir ../jace-runs \
   --run-id tla-self-play \
   --decks-path ../jace-runs/data/decks.pt \
-  --updates 600 \
-  --curriculum-stages 90:0,180:200,347:400 \
-  --curriculum-blend-updates 10 \
+  --belief-stream \
   --collect-workers 8 \
   --eval-workers 8
 ```
@@ -43,14 +43,16 @@ uv run python -m jace.train.full_data \
   --runs-dir ../jace-runs \
   --run-id tla-self-play \
   --decks-path ../jace-runs/data/decks.pt \
-  --updates 1000 \
+  --updates 2500 \
   --resume
 ```
 
 Pass `--init-checkpoint <path>` with a new `--run-id` to start a fresh schedule
-from a `.safetensors` checkpoint. Add `--belief-stream --belief-aux-weight 0.0`
-to train the history-aware `BeliefNet` and `DeckScorer` online from recorded
-self-play games without perturbing the policy trunk.
+from a `.safetensors` checkpoint. `--belief-stream` defaults to the O(1)
+recurrent GRU encoder (`--belief-encoder gru`) with `--belief-aux-weight 0.0` to
+train `BeliefNet` and `DeckScorer` online from recorded self-play games without
+perturbing the policy trunk. Nested card-pool curricula remain opt-in via
+`--curriculum-stages`.
 
 ## Belief, `DeckScorer`, and search Arena
 
@@ -68,8 +70,9 @@ uv run python -m jace.train.belief \
 ```
 
 Run mirrored Arena head-to-head matches with closed-decklist local search
-(`jace.forks.arena`) or inspect the Bradley-Terry leaderboard
-(`jace.eval.arena`):
+(`jace.forks.arena`, defaulting to Base Exp2: `horizon=24`,
+`confidence_skip_prob=0.98`, unpruned `root_filter="all"`) or inspect the
+Bradley-Terry leaderboard (`jace.eval.arena`):
 
 ```sh
 uv run python -m jace.forks.arena match \
@@ -78,7 +81,6 @@ uv run python -m jace.forks.arena match \
   --model-a path/to/policy.safetensors \
   --model-b path/to/policy.safetensors \
   --search-worlds 16 \
-  --horizon 24 \
   --belief-id tla \
   --deals 50
 
@@ -101,11 +103,13 @@ such as `decks.pt`) compressed over `colab ssh` stdin with SHA-256 verification
 `jace.train.full_data` detached via `colab exec` so SSH tunnels never hang.
 `--high-mem` is automatically omitted on `A100`, `G4`, and `H100` where Colab
 rejects `shape=hm`. On CUDA runtimes, `jace.train.full_data` defaults
-`--precision auto` to `bf16` and enables `--live-tokens` automatically (with
-`--stream-norm` and `--focus-film` available as architecture flags). A
-tunnel-free `colab exec` loop polls every 5 minutes (avoiding the 3-hour idle
-timeout), syncs `metrics.jsonl`, `config.json`, `checkpoints/resume-state.pt`,
-and incremental `games/` replays and `forensics/` reports every
+`--precision auto` to `bf16` and enables `--live-tokens` automatically alongside
+the `modern` backbone defaults (`--stream-norm`, `--focus-film`,
+`--z-loss-coef 1e-4`). A tunnel-free `colab exec` loop polls every 2 minutes
+with process-tree `RSS_MB` reporting (and optional `--max-rss-gb` auto-restart),
+syncs `metrics.jsonl`, `config.json`, chunked SHA-256 verified
+`checkpoints/resume-state.pt` files (over `--download-chunk-mb`, default 256
+MiB), and incremental `games/` replays and `forensics/` reports every
 `--sync-interval-s`, and stops the VM unless `--keep-vm` is set. Arguments after
 `--` forward to `jace.train.full_data`.
 
